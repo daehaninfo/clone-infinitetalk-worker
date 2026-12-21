@@ -126,7 +126,7 @@ COPY handler.py /opt/worker/handler.py
 WORKDIR /opt/worker
 
 # 워커 모듈 자체도 import 되는지 확인한다(GPU 없이 import 가능하게 설계된 파일).
-RUN python3 -c "import importlib.util; spec = importlib.util.spec_from_file_location('handler', '/opt/worker/handler.py'); mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); print('handler import ok', mod.WORKER_VERSION)"
+RUN python3 -c "import handler; print('handler import ok', handler.WORKER_VERSION)"
 
 # RunPod 서버리스: 컨테이너가 handler.py 를 실행하면 runpod.serverless 가 큐를 받는다.
 CMD ["python3", "/opt/worker/handler.py"]
