@@ -31,25 +31,82 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 # 공식 InfiniteTalk 저장소(MeiGen-AI/InfiniteTalk) — 커밋을 고정해 재현 가능하게 빌드한다.
-ARG INFINITETALK_COMMIT=main
+ARG INFINITETALK_COMMIT=50aa0a94184315407a991ae804d9b58d6d311ba8
 RUN git clone https://github.com/MeiGen-AI/InfiniteTalk.git /opt/InfiniteTalk \
     && cd /opt/InfiniteTalk \
-    && git checkout "${INFINITETALK_COMMIT}" \
-    && pip install -r requirements.txt
+    && git checkout "${INFINITETALK_COMMIT}"
+
+# 공식 requirements.txt 는 하한만 적혀 있어 2026년 최신 pip 해석에서는 transformers 5·diffusers 0.43·
+# accelerate 1.16 이 들어오면서 torch 를 2.16.0 으로 올려 버려, 베이스 이미지의 torch 2.4.1+cu124·
+# torchvision 0.19.1+cu124 와 충돌한다(2026-12-22 첫 빌드 실측).
+# InfiniteTalk·Wan2.1 이 나온 2025년 조합으로 버전을 고정하고, torch 3종은 베이스 이미지 버전에 묶는다.
+# librosa·soundfile(generate_infinitetalk.py) 과 misaki[en](kokoro) 은 requirements.txt 에 없어 추가한다.
+RUN printf 'torch==2.4.1\ntorchvision==0.19.1\ntorchaudio==2.4.1\n' > /tmp/torch-constraints.txt \
+    && cd /opt/InfiniteTalk \
+    && pip install -c /tmp/torch-constraints.txt \
+        "accelerate==1.10.1" \
+        "diffusers==0.35.1" \
+        "transformers==4.55.4" \
+        "xfuser==0.4.2" \
+        "gradio==5.49.1" \
+        "optimum-quanto==0.2.6" \
+        "librosa==0.11.0" \
+        soundfile \
+        "misaki[en]" \
+        -r requirements.txt
 
 # RunPod SDK + R2 업로드(boto3) + Real-ESRGAN.
 # basicsr 1.4.2 는 torchvision>=0.17 에서 없어진 functional_tensor 를 import 하므로 패치한다.
-RUN pip install runpod boto3 "realesrgan==0.3.0" "basicsr==1.4.2" facexlib gfpgan pillow \
+# (명령 이름대로 `import basicsr` 를 먼저 하면 degradations.py 를 읽다가 실패하므로 경로부터 찾는다.)
+RUN pip install -c /tmp/torch-constraints.txt runpod boto3 "realesrgan==0.3.0" "basicsr==1.4.2" facexlib gfpgan pillow \
     && python - <<'PY'
+from importlib.util import find_spec
 from pathlib import Path
-import basicsr
-p = Path(basicsr.__file__).parent / "data" / "degradations.py"
-s = p.read_text(encoding="utf-8")
-s = s.replace(
-    "from torchvision.transforms.functional_tensor import rgb_to_grayscale",
-    "from torchvision.transforms.functional import rgb_to_grayscale",
-)
-p.write_text(s, encoding="utf-8")
+
+root = Path(find_spec("basicsr").origin).parent
+patched = 0
+for path in root.rglob("*.py"):
+    text = path.read_text(encoding="utf-8")
+    if "torchvision.transforms.functional_tensor" in text:
+        path.write_text(
+            text.replace(
+                "torchvision.transforms.functional_tensor",
+                "torchvision.transforms.functional",
+            ),
+            encoding="utf-8",
+        )
+        patched += 1
+print(f"basicsr functional_tensor 패치: {patched}개 파일")
+assert patched >= 1, "basicsr degradations.py 패치 대상을 찾지 못했습니다"
+PY
+
+# 빌드 시점 의존성 검증 — torch/torchvision 짝과 런타임 import 가 실제로 되는지 확인한다.
+RUN python - <<'PY'
+import importlib
+
+import torch
+import torchvision
+
+print("torch", torch.__version__, "/ torchvision", torchvision.__version__)
+for name in [
+    "torchaudio",
+    "xformers.ops",
+    "xfuser.core.distributed",
+    "diffusers",
+    "transformers",
+    "accelerate",
+    "optimum.quanto",
+    "librosa",
+    "soundfile",
+    "misaki.en",
+    "misaki.espeak",
+    "realesrgan",
+    "basicsr",
+    "runpod",
+    "cv2",
+]:
+    importlib.import_module(name)
+    print("import ok:", name)
 PY
 
 # xformers·flash-attn 은 베이스 이미지에 맞는 torch 와 함께 설치돼 있다.
