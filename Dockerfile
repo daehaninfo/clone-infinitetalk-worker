@@ -86,6 +86,7 @@ PY
 # 빌드 시점 의존성 검증 — torch/torchvision 짝과 런타임 import 가 실제로 되는지 확인한다.
 RUN python - <<'PY'
 import importlib
+from importlib.util import find_spec
 
 import torch
 import torchvision
@@ -94,7 +95,6 @@ print("torch", torch.__version__, "/ torchvision", torchvision.__version__)
 for name in [
     "torchaudio",
     "xformers.ops",
-    "xfuser.core.distributed",
     "diffusers",
     "transformers",
     "accelerate",
@@ -110,6 +110,11 @@ for name in [
 ]:
     importlib.import_module(name)
     print("import ok:", name)
+
+# xfuser 는 import 시점에 torch.cuda.get_device_name() 을 불러 GPU 드라이버가 없는 빌드 컨테이너에서는
+# 실패한다(2026-12-22 빌드 실측). GPU 가 있는 RunPod 에서는 그대로 import 되므로 여기서는 설치 여부만 본다.
+assert find_spec("xfuser.core.distributed") is not None, "xfuser 미설치"
+print("package present: xfuser.core.distributed")
 PY
 
 # flash_attn 은 선택 사항(없으면 attention.py 가 torch SDPA 로 떨어짐)이라 컴파일이 오래 걸리는 flash_attn 은 굽지 않는다.
