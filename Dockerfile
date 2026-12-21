@@ -41,6 +41,8 @@ RUN git clone https://github.com/MeiGen-AI/InfiniteTalk.git /opt/InfiniteTalk \
 # torchvision 0.19.1+cu124 와 충돌한다(2026-12-22 첫 빌드 실측).
 # InfiniteTalk·Wan2.1 이 나온 2025년 조합으로 버전을 고정하고, torch 3종은 베이스 이미지 버전에 묶는다.
 # librosa·soundfile(generate_infinitetalk.py) 과 misaki[en](kokoro) 은 requirements.txt 에 없어 추가한다.
+# xformers 는 베이스 이미지에 없다(2026-12-22 빌드 실측) — attention.py 가 import xformers.ops 를 무조건 하므로
+# torch==2.4.1 용 휠(0.0.28.post1)을 여기서 설치한다.
 RUN printf 'torch==2.4.1\ntorchvision==0.19.1\ntorchaudio==2.4.1\n' > /tmp/torch-constraints.txt \
     && cd /opt/InfiniteTalk \
     && pip install -c /tmp/torch-constraints.txt \
@@ -48,6 +50,7 @@ RUN printf 'torch==2.4.1\ntorchvision==0.19.1\ntorchaudio==2.4.1\n' > /tmp/torch
         "diffusers==0.35.1" \
         "transformers==4.55.4" \
         "xfuser==0.4.2" \
+        "xformers==0.0.28.post1" \
         "gradio==5.49.1" \
         "optimum-quanto==0.2.6" \
         "librosa==0.11.0" \
@@ -109,11 +112,13 @@ for name in [
     print("import ok:", name)
 PY
 
-# xformers·flash-attn 은 베이스 이미지에 맞는 torch 와 함께 설치돼 있다.
-# (베이스 태그에 없으면 README 의 "수동 설치" 명령을 참고해 추가한다.)
+# flash_attn 은 선택 사항(없으면 attention.py 가 torch SDPA 로 떨어짐)이라 컴파일이 오래 걸리는 flash_attn 은 굽지 않는다.
 
 COPY handler.py /opt/worker/handler.py
 WORKDIR /opt/worker
+
+# 워커 모듈 자체도 import 되는지 확인한다(GPU 없이 import 가능하게 설계된 파일).
+RUN python3 -c "import importlib.util; spec = importlib.util.spec_from_file_location('handler', '/opt/worker/handler.py'); mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); print('handler import ok', mod.WORKER_VERSION)"
 
 # RunPod 서버리스: 컨테이너가 handler.py 를 실행하면 runpod.serverless 가 큐를 받는다.
 CMD ["python3", "/opt/worker/handler.py"]
