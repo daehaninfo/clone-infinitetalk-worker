@@ -87,6 +87,7 @@ PY
 RUN python - <<'PY'
 import importlib
 from importlib.util import find_spec
+from pathlib import Path
 
 import torch
 import torchvision
@@ -112,8 +113,10 @@ for name in [
     print("import ok:", name)
 
 # xfuser 는 import 시점에 torch.cuda.get_device_name() 을 불러 GPU 드라이버가 없는 빌드 컨테이너에서는
-# 실패한다(2026-12-22 빌드 실측). GPU 가 있는 RunPod 에서는 그대로 import 되므로 여기서는 설치 여부만 본다.
-assert find_spec("xfuser.core.distributed") is not None, "xfuser 미설치"
+# 실패한다(2026-12-22 빌드 실측). GPU 가 있는 RunPod 에서는 그대로 import 되므로 여기서는 패키지 파일만 확인한다.
+xfuser_spec = find_spec("xfuser")
+assert xfuser_spec is not None and xfuser_spec.origin, "xfuser 미설치"
+assert (Path(xfuser_spec.origin).parent / "core" / "distributed" / "__init__.py").is_file(), "xfuser.core.distributed 없음"
 print("package present: xfuser.core.distributed")
 PY
 
