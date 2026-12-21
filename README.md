@@ -97,8 +97,11 @@ FP8 양자화 모델은 공식 README "Run with the quantization model" 그대�
    gh workflow run build.yml -R daehaninfo/clone-infinitetalk-worker --ref main
    gh run list -R daehaninfo/clone-infinitetalk-worker --workflow build.yml --limit 3
    ```
+   2026-12-22 첫 성공 빌드(run 50849661020): `latest` → `sha256:48cf5ea80ca2e0ef80e4204875dbd4d20b28da10c53c343667f9cbbfdf7044a7`
+   (linux/amd64), 같이 푸시된 `sha-d930f887b9be5b004c5c20e6cfc6839f1a1a34f3` 태그.
 2. RunPod 콘솔에서 Serverless Endpoint 생성 — 이미지 `ghcr.io/daehaninfo/infinitetalk-1080p:latest`
-   (비공개 패키지라 GHCR 읽기 권한 자격증명 등록 필요), GPU 48GB급(L40S/A40/RTX A6000),
+   (공개 패키지라 GHCR 자격증명 없이 익명 pull 가능 — 2026-12-22 익명 manifests HTTP 200 확인),
+   GPU 48GB급(L40S/A40/RTX A6000),
    컨테이너 디스크 20GB, 네트워크 볼륨 `/runpod-volume`(가중치), Active Workers 0(유휴 과금 없음),
    환경변수 `R2_ENDPOINT`·`R2_BUCKET=cloneedu-videos`·`R2_ACCESS_KEY_ID`·`R2_SECRET_ACCESS_KEY`·
    `R2_PUBLIC_BASE`.
