@@ -3,6 +3,27 @@
 공개 저장소 `daehaninfo/clone-infinitetalk-worker` — GHCR 이미지 `ghcr.io/daehaninfo/infinitetalk-1080p` 를
 GitHub Actions 표준 러너(0원)로 빌드·푸시한다.
 
+## v4 (2026-12-22) — 비율고정(가로 눌림 제거) · 코끝 네모 경계 제거 · 치아 페더
+
+- **얼굴 가로 눌림 11.1% 제거** — v3 는 480p 버킷 프레임(896×448, 2:1)을 `outscale = 1920/896 = 2.1429` 로 1920×960 으로 키운 뒤
+  ffmpeg 에서 세로만 1080 으로 늘려 얼굴이 가로로 11.1% 눌렸다. v4 는 업스케일 배율을 **cover** `max(1920/src_w, 1080/src_h)`
+  (896×448 → 2.4108 → 2160×1080)로 잡고, 인코딩 필터를 `scale=1920:1080:flags=lanczos:force_original_aspect_ratio=increase,crop=1920:1080,setsar=1`
+  로 바꿔 **비등방 스트레치 없이 중앙 crop 만** 한다(종횡비 오차 0%). 720p 버킷(1280×720)은 1.5 → 1920×1080 crop 0.
+  생성 버킷이 원본 16:9 사진을 2:1 로 중앙 crop 한 것이므로, 2160×1080 → 1920×1080 중앙 crop 은 좌우 5.55% 안쪽만 보는 원본 구도가 된다.
+- **코끝 네모 경계 제거** — v3 마스크는 ROI 상단(y 0.56)이 코끝 하이라이트(밝고 덜 붉은 살색)에 걸려 그 부분만 부드럽게 만든
+  직사각형 자국이 남았다. v4 는 얼굴 상자 기준 타원형 2D 윈도우(중심 x 0.50 · y 0.78, 반지름 x 0.20 · y 0.08, r≤0.60 은 1,
+  r≥1 은 0)를 마스크에 곱하고 ROI 테두리 여백(짧은 변 8%)에서도 0 으로 떨어뜨린다 — 코끝(y 0.56~0.64)은 가중치 0, ROI 경계 변화 0.
+- **치아 페더·엣지 완화** — 가우시안 페더 1.8 → 2.6px, 마스크 안에서만 약한 가우시안 엣지 소프트닝(σ 1.1px · 30%)을 더해
+  0.52초 치아 윗경계의 각짐을 완화한다(입술·피부는 마스크 밖이라 불변).
+- 응답에 `esrgan_wh`·`encode_filter`·`aspect_mode`·`teeth_window` 추가, `teeth_soften_version: "v4"`.
+- **v4 실측**(v3 와 같은 입력·seed 42·480p→1080p, 콜드 1회): job `d4f6601e-857a-4b9a-ae06-0a70244392f9-u2` COMPLETED —
+  delay 113.7초 · execution **958.0초(15.97분)** · 비용 **$0.5221** · engine_load 489.8 / diffusion 376.4 / save 3.9 / upscale 64.4초.
+  1920×1080 25fps 141프레임 5.696초 · 4,137,910B · sha256 `9d6ad842…` · 오디오 정합 0.9999 @ 0.0ms.
+  빌드 run **50967023110** 성공(6m40s), commit `44241e3` → `latest` = `sha-44241e3c080a80d892151826fcab5c635b2ca6cc`,
+  index digest `sha256:00afd078ddc89fc4c3668ccdcff3e2f858222aa2b7e2f3681796f14240c8fe43`. 엔드포인트 `qn8nlp65xbf95k` version 5.
+  롤백: `sha-8d662c9b8272fd38aee3574122947ca9604355ca`(v3).
+- 로컬 단위 테스트: `python3 tests/test_v4_pipeline.py` (5/5 — cover 배율·중앙 crop 원형 유지·crop 없음·ROI 경계 변화 0·윈도우 끄면 v3 스텝 재현).
+
 ## v3 (2026-12-22) — 치아 보완 · 480p→1080p 고속 프리셋
 
 - **치아 보완 v3** — 입 안쪽 ROI(얼굴 상자 대비 x 0.24~0.76 · y 0.56~0.86)로 좁힌 마스크(밝기 0.60→0.78 · 채도 0.24→0.36,
@@ -166,6 +187,9 @@ FP8 양자화 모델은 공식 README "Run with the quantization model" 그대�
 ## 로컬 검증
 
 ```bash
+# 워커 단독(v4: cover 배율·중앙 crop·치아 타원 윈도우) — GPU·torch 불필요
+python3 tests/test_v4_pipeline.py
+
 cd /workspace/projects/clone-studio
 python3 -m ruff check workers/infinitetalk-1080p/handler.py
 cd services/api && CLONE_STUDIO_STYLE_DB=/tmp/styles.db python3 -m pytest tests/test_infinitetalk_gateway.py -q
