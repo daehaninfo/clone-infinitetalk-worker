@@ -3,6 +3,22 @@
 공개 저장소 `daehaninfo/clone-infinitetalk-worker` — GHCR 이미지 `ghcr.io/daehaninfo/infinitetalk-1080p` 를
 GitHub Actions 표준 러너(0원)로 빌드·푸시한다.
 
+## v3 (2026-12-22) — 치아 보완 · 480p→1080p 고속 프리셋
+
+- **치아 보완 v3** — 입 안쪽 ROI(얼굴 상자 대비 x 0.24~0.76 · y 0.56~0.86)로 좁힌 마스크(밝기 0.60→0.78 · 채도 0.24→0.36,
+  가우시안 페더 1.8px) 안에서만 ① 원본 리사이즈 블렌드 최대 0.82 ② 로컬 대비 압축 40%(가우시안 σ 4px)
+  ③ 하이라이트 소프트 숄더(니 0.70 · 롤 0.85) ④ 웜 틴트 0.035 ⑤ 윗입술·입꼬리 음영(0.08/0.06)을 준다.
+  마스크 밖(입술 윤곽·피부·배경)은 건드리지 않는다. v2 0.36초 치아 상자 max lum 190.3→181.3.
+- **`resolution`("480p" | "720p")** — 별칭 `generation_scale`·`size`. 480p 는 `--size infinitetalk-480` 뒤
+  Real-ESRGAN 업스케일(동적 outscale `1920/src_w`; 480p 실측 소스 896×448 → 2.1429). 480p 전용 LightX2V LoRA
+  (`INFINITETALK_LORA_480P`, 기본 `/runpod-volume/weights/lightx2v/lightx2v_I2V_14B_480p_cfg_step_distill_rank64_bf16.safetensors`)가
+  있으면 자동 사용하고 응답 `lora_used` 에 남긴다.
+- v3 실측(5.696초, 콜드): execution **892.8초** · $0.4874 · diffusion 427.45초 · engine_load 381.63초 · upscale 57.74초
+  (v2 720p→1080p: 1,464.5초 · $0.7678 · diffusion 928.13초). 빌드 run 50957465757, commit `8d662c9`
+  → `latest` = `sha-8d662c9b8272fd38aee3574122947ca9604355ca`, index digest `sha256:4817e5d358cd862080a166911476fdeff7e492fad3e3b1f96114b1a84cd89ff0`.
+  엔드포인트 `qn8nlp65xbf95k` version 4. 롤백: `sha-d3eb2b235deca9abf099e6f6b51d78967dd3da48`(v2).
+
+
 ## v2 (2026-12-22) — 속도·치아 완화·실연결
 
 - **호환 패치를 이미지 본체에 반영** — `patches/apply_infinitetalk_patches.py` 가 빌드 때 `/opt/InfiniteTalk` 에 적용:
