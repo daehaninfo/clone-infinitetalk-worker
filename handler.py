@@ -1,18 +1,25 @@
-"""InfiniteTalk 4스텝(LightX2V FP8) 720p + Real-ESRGAN 1080p 업스케일 — RunPod 서버리스 워커.
+"""InfiniteTalk 4스텝(LightX2V FP8) 480p/720p + Real-ESRGAN 1080p 업스케일 — RunPod 서버리스 워커.
 
 v2 (2026-12-22): 이미지에 InfiniteTalk 호환 패치(patches/apply_infinitetalk_patches.py)와
 flash_attn(prebuilt 휠)을 굽고, 파이프라인을 프로세스 메모리에 상주시켜(warm cache)
 같은 워커의 다음 작업에서 60GB 가중치 재로드를 건너뛴다. Real-ESRGAN 업스케일 뒤
 입·치아 하이라이트 과샤프닝을 완화하고, ffmpeg 4.4.2 호환 옵션(-vsync cfr)을 쓴다.
 
+v3 (2026-12-22): ① 치아 보완 — 입 안쪽(치아) 마스크를 좁히고 마스크 가장자리를 페더링한 뒤
+로컬 대비 압축 + 완만한 하이라이트 숄더 롤오프 + 미세한 아이보리 틴트로 '흰 덩어리' 느낌을
+없앤다. 입술 윤곽·피부는 마스크 밖이므로 건드리지 않는다. ② `resolution`("480p" | "720p",
+별칭 `generation_scale`·`size`) 옵션 — 480p 로 빠르게 생성한 뒤 Real-ESRGAN 으로
+1920×1080 업스케일하는 고속 경로(480p 전용 LightX2V LoRA 가 볼륨에 있으면 자동 사용).
+
 계약(클론스튜디오 `services/api/app/console/infinitetalk_gateway.py` 와 같은 모양)
   입력  cond_video_url | cond_video_b64 : 인물 사진 또는 모션 베이스 영상(mp4)
         audio_url | audio_b64           : 조각 음성(wav/mp3)
         duration_seconds (선택)          : 조각 길이(초) — 최대 프레임 계산에 쓴다
         prompt (선택)                    : 강의 상황 영문 프롬프트
-        steps (기본 4), size ("720p"), upscale ("1080p" | "off"), seed (42),
-        fps (25), motion_frame (9), audio_guide_scale (2.0), text_guide_scale (1.0),
-        sample_shift (5.0), return_mode ("url" | "b64"), r2_key (url 반환 시)
+        steps (기본 4), resolution ("480p"|"720p", 기본 720p; `generation_scale`·`size` 별칭),
+        upscale ("1080p" | "off"), seed (42), fps (25), motion_frame (9),
+        audio_guide_scale (2.0), text_guide_scale (1.0), sample_shift (5.0),
+        return_mode ("url" | "b64"), r2_key (url 반환 시)
   출력  COMPLETED일 때 output = {video_url | video_b64, width, height, fps, duration,
         frames, upscale, upscale_engine, model, steps, seed, processing_time, r2_key,
         timings, warm_cache}
@@ -40,7 +47,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-WORKER_VERSION = "infinitetalk-4step-720p-esrgan-1080p-v2"
+WORKER_VERSION = "infinitetalk-4step-480p-720p-esrgan-1080p-v3"
 MODEL_NAME = "Wan2.1 InfiniteTalk 14B (LightX2V 4-step FP8) + Real-ESRGAN"
 
 _BAKED_REPO_DIR = Path("/opt/InfiniteTalk")
@@ -85,6 +92,14 @@ LORA_DIR = Path(
         "/runpod-volume/weights/lightx2v/lightx2v_I2V_14B_720p_cfg_step_distill_rank64_bf16.safetensors",
     )
 )
+# 480p 생성 시 우선 쓰는 LightX2V 480p LoRA(같은 480P 베이스 가중치에 맞춘 것).
+# 볼륨에 없으면 720p LoRA 로 그대로 진행한다(결과에 lora_used 로 어느 파일을 썼는지 남긴다).
+LORA_DIR_480P = Path(
+    os.environ.get(
+        "INFINITETALK_LORA_480P",
+        "/runpod-volume/weights/lightx2v/lightx2v_I2V_14B_480p_cfg_step_distill_rank64_bf16.safetensors",
+    )
+)
 ESRGAN_WEIGHTS = Path(
     os.environ.get(
         "INFINITETALK_ESRGAN_WEIGHTS",
@@ -102,7 +117,16 @@ DEFAULT_STEPS = 4
 MIN_STEPS = 4
 MAX_STEPS = 8
 DEFAULT_SIZE = "720p"
-SIZE_WH = {"720p": (1280, 720)}
+SIZE_WH = {"480p": (832, 480), "720p": (1280, 720)}
+RESOLUTION_OPTIONS = ("480p", "720p")
+SIZE_ALIASES = {
+    "480": "480p",
+    "480p": "480p",
+    "infinitetalk-480": "480p",
+    "720": "720p",
+    "720p": "720p",
+    "infinitetalk-720": "720p",
+}
 DEFAULT_UPSCALE = "1080p"
 UPSCALE_OPTIONS = ("1080p", "off")
 UPSCALE_WH = {1920, 1080}
@@ -119,13 +143,40 @@ COMFY_STEPS = 4
 # v2 업스케일·치아 완화 설정 (2026-12-22)
 # v1 은 outscale=2.0(2560×1408) 으로 줄인 뒤 ffmpeg 로 1920×1080 으로 한 번 더 줄였다.
 # v2 는 1.5배(1920×1056)로 바로 뽑아 재표본을 한 단계 줄인다.
-ESRGAN_OUTSCALE = float(os.environ.get("INFINITETALK_ESRGAN_OUTSCALE", "1.5"))
+# v3: 기본은 원본 폭 기준 동적 outscale(1920/src_width, 720p≈1.5 · 480p≈2.31).
+#     env INFINITETALK_ESRGAN_OUTSCALE 를 주면 그 값을 고정으로 쓴다.
+_ESRGAN_OUTSCALE_ENV = (os.environ.get("INFINITETALK_ESRGAN_OUTSCALE") or "").strip()
+ESRGAN_OUTSCALE = float(_ESRGAN_OUTSCALE_ENV) if _ESRGAN_OUTSCALE_ENV else None
+ESRGAN_OUTSCALE_MIN = 1.0
+ESRGAN_OUTSCALE_MAX = 2.6
 # 전역 ESRGAN/원본 리사이즈 가중 블렌드 — 링잉·과샤프닝을 살짝 누른다(0.86 ESRGAN + 0.14 원본).
 ESRGAN_GLOBAL_BLEND = float(os.environ.get("INFINITETALK_ESRGAN_GLOBAL_BLEND", "0.14"))
-# 입·치아 하이라이트 영역 최대 블렌드 비율과 하이라이트 니(0~1)
-TEETH_BLEND_MAX = float(os.environ.get("INFINITETALK_TEETH_BLEND_MAX", "0.65"))
-TEETH_HIGHLIGHT_KNEE = float(os.environ.get("INFINITETALK_TEETH_HIGHLIGHT_KNEE", "0.80"))
-TEETH_HIGHLIGHT_ROLL = float(os.environ.get("INFINITETALK_TEETH_HIGHLIGHT_ROLL", "0.55"))
+# ── v3 치아 보완 (입 안쪽 로컬 대비 압축 + 하이라이트 숄더 롤오프 + 아이보리 틴트) ──
+# 입·치아 영역 최대 블렌드(원본 리사이즈 쪽으로). v2 0.65 → v3 0.82.
+TEETH_BLEND_MAX = float(os.environ.get("INFINITETALK_TEETH_BLEND_MAX", "0.82"))
+# 마스크 기준(0~1): 밝기 smoothstep(0.60→0.78) · 채도 상한 smoothstep(0.24→0.36)에서 배제.
+# (이 영상의 치아는 따뜻한 흰색이라 채도가 0.22~0.30 사이 — 피부 0.33 보다 낮은 점을 쓴다.)
+TEETH_BRIGHT_LOW = float(os.environ.get("INFINITETALK_TEETH_BRIGHT_LOW", "0.60"))
+TEETH_BRIGHT_HIGH = float(os.environ.get("INFINITETALK_TEETH_BRIGHT_HIGH", "0.78"))
+TEETH_SAT_LOW = float(os.environ.get("INFINITETALK_TEETH_SAT_LOW", "0.24"))
+TEETH_SAT_HIGH = float(os.environ.get("INFINITETALK_TEETH_SAT_HIGH", "0.36"))
+# 하이라이트 소프트 숄더: 이 밝기(0~1) 위의 초과분만 완만하게 눌러 상한을 아이보리 톤으로 낮춘다.
+TEETH_KNEE = float(os.environ.get("INFINITETALK_TEETH_KNEE", "0.70"))
+TEETH_HIGHLIGHT_ROLL = float(os.environ.get("INFINITETALK_TEETH_HIGHLIGHT_ROLL", "0.85"))
+# 마스크 안에서만 쓰는 로컬 대비 압축 강도(0~1)·가우시안 반경(px at 1080p)·마스크 페더 반경
+TEETH_LOCAL_CONTRAST = float(os.environ.get("INFINITETALK_TEETH_LOCAL_CONTRAST", "0.40"))
+TEETH_LOCAL_SIGMA = float(os.environ.get("INFINITETALK_TEETH_LOCAL_SIGMA", "4.0"))
+TEETH_MASK_FEATHER = float(os.environ.get("INFINITETALK_TEETH_MASK_FEATHER", "1.8"))
+# 치아의 푸른 흰색을 줄이는 미세한 따뜻한 틴트(B 채널 감쇠 비율)
+TEETH_WARM_TINT = float(os.environ.get("INFINITETALK_TEETH_WARM_TINT", "0.035"))
+# 윗입술 그림자(위쪽)·입꼬리 음영(양옆)을 마스크 안에서만 살짝 준다 — 평평한 덩어리 대신 입체감.
+TEETH_TOP_SHADE = float(os.environ.get("INFINITETALK_TEETH_TOP_SHADE", "0.08"))
+TEETH_SIDE_SHADE = float(os.environ.get("INFINITETALK_TEETH_SIDE_SHADE", "0.06"))
+# 입 안쪽 ROI(얼굴 상자 대비 비율) — v2(0.18~0.82 × 0.58~0.99)는 목·옷깃 흰 영역까지 걸렸다.
+TEETH_ROI_X0 = 0.24
+TEETH_ROI_X1 = 0.76
+TEETH_ROI_Y0 = 0.56
+TEETH_ROI_Y1 = 0.86
 
 
 class WorkerInputError(ValueError):
@@ -270,9 +321,16 @@ def parse_input(event: Any, workdir: Path) -> JobInput:
     else:
         cond_kind = "video" if cond_suffix in {".mp4", ".mov", ".webm"} else "image"
 
-    size = str(data.get("size") or DEFAULT_SIZE).strip().lower()
+    raw_size = data.get("resolution")
+    if raw_size is None or str(raw_size).strip() == "":
+        raw_size = data.get("generation_scale")
+    if raw_size is None or str(raw_size).strip() == "":
+        raw_size = data.get("size")
+    if raw_size is None or str(raw_size).strip() == "":
+        raw_size = DEFAULT_SIZE
+    size = SIZE_ALIASES.get(str(raw_size).strip().lower(), "")
     if size not in SIZE_WH:
-        raise WorkerInputError("size_invalid", "size는 720p만 지원합니다.")
+        raise WorkerInputError("size_invalid", "resolution 은 480p 또는 720p 입니다.")
     upscale = str(data.get("upscale") or DEFAULT_UPSCALE).strip().lower()
     if upscale not in UPSCALE_OPTIONS:
         raise WorkerInputError("upscale_invalid", "upscale 은 1080p 또는 off 입니다.")
@@ -432,7 +490,11 @@ def generate_args(
     ]
     if job.text_guide_scale <= 1.0 and job.steps <= 4:
         # LightX2V 4스텝 증류 LoRA — 공식 README: text guidance 1, audio guidance 2 권장.
-        command += ["--lora_dir", str(lora_dir), "--lora_scale", "1.0"]
+        # 480p 는 480p 전용 LoRA 가 볼륨에 있으면 그걸 우선 쓴다(없으면 720p LoRA 그대로).
+        lora_to_use = lora_dir
+        if job.size == "480p" and lora_dir == LORA_DIR and LORA_DIR_480P.is_file():
+            lora_to_use = LORA_DIR_480P
+        command += ["--lora_dir", str(lora_to_use), "--lora_scale", "1.0"]
     if quant in {"fp8", "int8"} and quant_dir.exists():
         command += ["--quant", quant, "--quant_dir", str(quant_dir)]
     return command
@@ -566,6 +628,13 @@ def upscale_video(
         return {"upscale": "off", "upscale_engine": "none"}
     engine = "realesrgan_x4v3"
     frame_stats: dict[str, Any] | None = None
+    # v3: 생성 해상도(720p/480p)에 맞춰 outscale 을 정한다 — 원본 폭을 1920 으로 키우는 배율.
+    src_info = probe_video(source)
+    src_w = int(src_info.get("width") or 0)
+    outscale = ESRGAN_OUTSCALE
+    if outscale is None:
+        outscale = 1.5 if src_w <= 0 else round(1920.0 / float(src_w), 4)
+    outscale = max(ESRGAN_OUTSCALE_MIN, min(ESRGAN_OUTSCALE_MAX, outscale))
     try:
         frames_dir = source.parent / "esrgan_frames"
         out_dir = source.parent / "esrgan_out"
@@ -585,7 +654,7 @@ def upscale_video(
             check=True,
             timeout=FFMPEG_TIMEOUT,
         )
-        frame_stats = _run_realesrgan_frames(frames_dir, out_dir)
+        frame_stats = _run_realesrgan_frames(frames_dir, out_dir, outscale=outscale)
         _encode_frames_to_1080p(out_dir, source, target)
     except Exception as exc:  # noqa: BLE001 - AI 업스케일 실패를 조용히 속이지 않는다
         if not allow_lanczos_fallback:
@@ -595,9 +664,11 @@ def upscale_video(
     return {
         "upscale": upscale,
         "upscale_engine": engine,
+        "source_wh": [src_w, int(src_info.get("height") or 0)],
         "target_wh": sorted(UPSCALE_WH, reverse=True),
-        "esrgan_outscale": ESRGAN_OUTSCALE,
+        "esrgan_outscale": outscale,
         "teeth_soften": True,
+        "teeth_soften_version": "v3",
         **(frame_stats or {}),
     }
 
@@ -633,20 +704,28 @@ def _detect_face_box(image: Any) -> tuple[int, int, int, int] | None:
 def _soften_teeth_highlights(
     out: Any, base: Any, face_box: tuple[int, int, int, int] | None
 ) -> Any:
-    """ESRGAN 결과의 입 안 치아 하이라이트만 원본 리사이즈(base)와 블렌드하고
-    하이라이트 꼭대기를 완만하게 눌러 과샤프닝(치아 도드라짐)을 줄인다.
-    얼굴 나머지 영역(눈·안경·피부)·배경은 건드리지 않는다."""
+    """ESRGAN 결과의 입 안쪽(치아) 영역만 보정한다(v3).
+
+    v2 는 밝고 채도 낮은 픽셀을 하이라이트 니(0.80) 위에서 눌렀으나 0.36초 같은 순간에
+    치아가 흰 덩어리로 남았다. v3 는 입 안쪽 ROI 를 좁히고 마스크 가장자리를 페더링한 뒤
+      1) 원본 리사이즈(base) 쪽으로 더 섞고(최대 0.78)
+      2) 마스크 안에서만 로컬 대비를 압축해(가우시안 4px 기준) 덩어리진 명암을 평탄화하고
+      3) 하이라이트 소프트 숄더(니 0.70 · 롤 0.80)로 아이보리 톤 상한을 낮추고
+      4) 푸른 흰색을 줄이는 미세한 따뜻한 틴트를 준다.
+    마스크(밝고 중성인 입 안쪽) 밖 — 입술 윤곽·피부·배경 — 은 손대지 않는다.
+    """
 
     if face_box is None or TEETH_BLEND_MAX <= 0.0:
         return out
+    import cv2  # noqa: PLC0415
     import numpy as np  # noqa: PLC0415
 
     h, w = out.shape[:2]
     fx, fy, fw, fh = face_box
-    x0 = max(0, int(fx + 0.18 * fw))
-    x1 = min(w, int(fx + 0.82 * fw))
-    y0 = max(0, int(fy + 0.58 * fh))
-    y1 = min(h, int(fy + 0.99 * fh))
+    x0 = max(0, int(fx + TEETH_ROI_X0 * fw))
+    x1 = min(w, int(fx + TEETH_ROI_X1 * fw))
+    y0 = max(0, int(fy + TEETH_ROI_Y0 * fh))
+    y1 = min(h, int(fy + TEETH_ROI_Y1 * fh))
     if x1 - x0 < 8 or y1 - y0 < 8:
         return out
     roi = out[y0:y1, x0:x1].astype(np.float32) / 255.0
@@ -655,26 +734,55 @@ def _soften_teeth_highlights(
     lo = roi.min(axis=2)
     lum = roi.mean(axis=2)
     sat = hi - lo
-    # 밝고(>=0.66) 채도가 낮은(<=0.34) 픽셀 = 치아·입안 하이라이트. 경계는 부드럽게.
-    bright = _smoothstep(np, 0.66, 0.86, lum)
-    neutral = 1.0 - _smoothstep(np, 0.10, 0.34, sat)
-    mask = (bright * neutral)[..., None] * TEETH_BLEND_MAX
-    blended = roi * (1.0 - mask) + base_roi * mask
-    over = np.clip(blended - TEETH_HIGHLIGHT_KNEE, 0.0, None)
-    blended = np.clip(blended - over * TEETH_HIGHLIGHT_ROLL, 0.0, 1.0)
+    # 밝고(>=0.60) 채도가 낮은(<=0.36, 피부·입술보다 덜 붉은) 픽셀 = 치아·입안 하이라이트.
+    bright = _smoothstep(np, TEETH_BRIGHT_LOW, TEETH_BRIGHT_HIGH, lum)
+    neutral = 1.0 - _smoothstep(np, TEETH_SAT_LOW, TEETH_SAT_HIGH, sat)
+    mask = (bright * neutral).astype(np.float32)
+    if float(mask.max()) <= 0.0:
+        return out
+    # 마스크 가장자리만 부드럽게 페더링 — 치아 경계가 잘린 블록처럼 보이지 않는다.
+    if TEETH_MASK_FEATHER > 0.0:
+        mask = cv2.GaussianBlur(mask, (0, 0), TEETH_MASK_FEATHER)
+    mask = np.clip(mask, 0.0, 1.0)
+    m3 = mask[..., None]
+    # 1) ESRGAN 결과를 원본 리사이즈(base) 쪽으로 섞어 과샤프닝 완화
+    blended = roi * (1.0 - m3 * TEETH_BLEND_MAX) + base_roi * (m3 * TEETH_BLEND_MAX)
+    # 2) 입 안쪽 로컬 대비 압축 — 덩어리진 밝고 어두운 무늬를 평탄화(마스크 안에서만)
+    if TEETH_LOCAL_CONTRAST > 0.0:
+        local_mean = cv2.GaussianBlur(blended, (0, 0), TEETH_LOCAL_SIGMA)
+        blended = blended - (blended - local_mean) * (m3 * TEETH_LOCAL_CONTRAST)
+    # 3) 하이라이트 소프트 숄더 — 니 위 초과분만 완만하게 눌러 상한을 낮춘다.
+    over = np.clip(blended - TEETH_KNEE, 0.0, None)
+    blended = np.clip(blended - over * (m3 * TEETH_HIGHLIGHT_ROLL), 0.0, 1.0)
+    # 4) 미세한 따뜻한 아이보리 틴트 — 푸른 흰색을 줄인다.
+    if TEETH_WARM_TINT > 0.0:
+        b_tint = 1.0 - mask * TEETH_WARM_TINT
+        g_tint = 1.0 - mask * (TEETH_WARM_TINT * 0.3)
+        blended[..., 2] *= b_tint
+        blended[..., 1] *= g_tint
+    # 5) 윗입술 그림자·입꼬리 음영 — 마스크 안에서만 위쪽과 양옆을 살짝 어둡게 해 입체감 부여.
+    if TEETH_TOP_SHADE > 0.0 or TEETH_SIDE_SHADE > 0.0:
+        rh, rw = mask.shape
+        yn = np.linspace(0.0, 1.0, rh, dtype=np.float32)[:, None]
+        xn = np.linspace(-1.0, 1.0, rw, dtype=np.float32)[None, :]
+        top_w = 1.0 - _smoothstep(np, 0.10, 0.55, yn)
+        side_w = _smoothstep(np, 0.55, 1.0, np.abs(xn))
+        shade = 1.0 - mask * (TEETH_TOP_SHADE * top_w + TEETH_SIDE_SHADE * side_w)
+        blended *= shade[..., None]
     result = out.copy()
-    result[y0:y1, x0:x1] = np.round(blended * 255.0).astype(np.uint8)
+    result[y0:y1, x0:x1] = np.round(np.clip(blended, 0.0, 1.0) * 255.0).astype(np.uint8)
     return result
 
 
-def _run_realesrgan_frames(frames_dir: Path, out_dir: Path) -> dict[str, int]:
+def _run_realesrgan_frames(
+    frames_dir: Path, out_dir: Path, *, outscale: float | None = None
+) -> dict[str, int]:
     """Real-ESRGAN(x4v3 compact)으로 프레임별 업스케일 → PNG 저장. GPU 필요.
 
     v2: outscale 1.5(1280×704 → 1920×1056)로 재표본을 한 단계 줄이고,
     전역 14% + 입·치아 하이라이트 최대 65%를 원본 리사이즈와 블렌드해 과샤프닝을 완화한다.
+    v3: outscale 을 원본 폭에 맞춰 동적(720p≈1.5 · 480p≈2.31)으로 쓰고 치아 보정을 강화한다.
     """
-
-    import numpy as np  # noqa: PLC0415
     import torch  # noqa: PLC0415 - GPU 실행 시에만 import
     from PIL import Image  # noqa: PLC0415
     from realesrgan import RealESRGANer  # noqa: PLC0415
@@ -702,9 +810,10 @@ def _run_realesrgan_frames(frames_dir: Path, out_dir: Path) -> dict[str, int]:
     )
     frames = 0
     faces = 0
+    use_outscale = float(outscale) if outscale is not None else float(ESRGAN_OUTSCALE or 1.5)
     for frame in sorted(frames_dir.glob("f_*.png")):
         image = Image.open(frame).convert("RGB")
-        esr, _ = upsampler.enhance(np.array(image), outscale=ESRGAN_OUTSCALE)
+        esr, _ = upsampler.enhance(np.array(image), outscale=use_outscale)
         oh, ow = esr.shape[:2]
         base = image.resize((ow, oh), Image.LANCZOS)
         base_arr = np.asarray(base, dtype=np.uint8)
@@ -721,7 +830,10 @@ def _run_realesrgan_frames(frames_dir: Path, out_dir: Path) -> dict[str, int]:
         image.close()
         base.close()
         frames += 1
-    print(f"[esrgan] frames={frames} faces={faces} outscale={ESRGAN_OUTSCALE}", flush=True)
+    print(
+        f"[esrgan] frames={frames} faces={faces} outscale={use_outscale} teeth=v3",
+        flush=True,
+    )
     return {"esrgan_frames": frames, "face_boxes": faces}
 
 
@@ -899,6 +1011,7 @@ def run_job(event: Any) -> dict[str, Any]:
             "model": MODEL_NAME,
             "steps": job.steps,
             "size": job.size,
+            "resolution": job.size,
             "seed": job.seed,
             "width": meta.get("width") or (1920 if job.upscale == "1080p" else 1280),
             "height": meta.get("height") or (1080 if job.upscale == "1080p" else 720),
@@ -925,6 +1038,10 @@ def run_job(event: Any) -> dict[str, Any]:
             },
             **upscale_info,
         }
+        if job.size == "480p" and LORA_DIR_480P.is_file():
+            result["lora_used"] = LORA_DIR_480P.name
+        elif job.steps <= 4:
+            result["lora_used"] = LORA_DIR.name if LORA_DIR else None
         if job.return_mode == "url":
             r2_key = job.r2_key or f"renders/infinitetalk/{int(started * 1000)}/out.mp4"
             result["video_url"] = upload_to_r2(output, r2_key)
