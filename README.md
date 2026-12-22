@@ -3,6 +3,34 @@
 공개 저장소 `daehaninfo/clone-infinitetalk-worker` — GHCR 이미지 `ghcr.io/daehaninfo/infinitetalk-1080p` 를
 GitHub Actions 표준 러너(0원)로 빌드·푸시한다.
 
+## v2 (2026-12-22) — 속도·치아 완화·실연결
+
+- **호환 패치를 이미지 본체에 반영** — `patches/apply_infinitetalk_patches.py` 가 빌드 때 `/opt/InfiniteTalk` 에 적용:
+  ① `wan/multitalk.py` 의 `from inspect import ArgSpec` 제거 ② wav2vec2 `attn_implementation="eager"`+가드
+  ③ `multitalk_model.py`·`clip.py`·`model.py` flash_attn 없으면 SDPA 폴백 ④ `_parse_args(argv)`·`_ENGINE_CACHE`(warm cache·단계 타이밍)
+  ⑤ 1인 모드(`human_num==1`)에서 쓰지 않는 `get_attn_map_with_target` 계산 생략.
+- **flash_attn 2.8.3.post2 prebuilt 휠** — 빌드 중 torch 의 `_GLIBCXX_USE_CXX11_ABI` 를 읽어
+  `cu12torch2.4cxx11abiTRUE/FALSE-cp311` 휠을 설치하고 import 로 검증한다(소스 빌드 없음).
+- **in-process warm cache** — v1 은 작업마다 `generate_infinitetalk.py` 서브프로세스를 띄워 60GB 가중치를
+  다시 읽었다. v2 는 `it_runtime.py` 로 같은 워커 프로세스에서 `generate_infinitetalk.generate()` 를 부르고,
+  `_ENGINE_CACHE` 가 파이프라인·wav2vec2 를 유지한다. **같은 컨테이너가 연달아 처리하는 작업(큐에 미리 들어온
+  다음 조각)에서 로드를 건너뛴다.** RunPod 은 작업이 끝나고 `idleTimeout`(5초)이 지나면 컨테이너를 stop/remove 하므로,
+  한가한 뒤 새로 들어온 단발 작업은 콜드 로드다.
+- **치아 과샤프닝 완화** — 기본 프롬프트에 절제된 입·치아 표현 추가, Real-ESRGAN `outscale` 2.0→1.5,
+  전역 14% + Haar 얼굴 검출 기반 입·치아 하이라이트 최대 65% 원본 블리드 및 하이라이트 롤오프.
+- **ffmpeg 4.4.2 호환** — 핸들러가 `-vsync cfr` 를 쓰므로 볼륨의 ffmpeg 래퍼가 필요 없다.
+- 응답에 `timings`(engine_load_s·diffusion_s·save_720p_s·upscale_1080p_s)와 `warm_cache` 추가.
+- v2 빌드(run 50935658387, commit `d3eb2b2`): `latest` = `sha-d3eb2b235deca9abf099e6f6b51d78967dd3da48`
+  → index digest `sha256:450f594fda5de44e9a0596436673e19ad1600cc315f8c43137a569643410b0ec`.
+  엔드포인트 `qn8nlp65xbf95k` 를 이 `sha-…` 태그로 PATCH(version 2)했고, HF Space `LeeWonJoo/clone-studio-api`
+  변수 `CLONE_STUDIO_RUNPOD_ENDPOINT_INFINITETALK=qn8nlp65xbf95k` 로 연결·capabilities `ready` 확인.
+  롤백: 같은 PATCH 로 `ghcr.io/daehaninfo/infinitetalk-1080p:sha-d930f887b9be5b004c5c20e6cfc6839f1a1a34f3`(v1).
+
+참고: `INFINITETALK_REPO_DIR` env 가 v1 볼륨 복사본을 가리켜도, 이미지에 `.clone_worker_v2` 마커가 있으면
+`handler.py` 가 `/opt/InfiniteTalk`(구워진 v2 패치 저장소)를 우선 사용한다(엔드포인트 env 에 R2 시크릿이 함께 있어
+통째로 바꾸지 않았다).
+
+
 클론스튜디오 자체 립싱크 엔진의 GPU 워커다. 2026-12-21 대표님 확정 지시
 ("#43746: 2번 자체엔진", "InfiniteTalk 4스텝 720p + 1080p 업스케일 자체 엔진")로 만들었다.
 LatentSync 1.6(512px)이 입만 따로 놀던 한계를 넘어, 입·턱·볼·고개가 말에 맞춰 함께
@@ -13,7 +41,9 @@ LatentSync 1.6(512px)이 입만 따로 놀던 한계를 넘어, 입·턱·볼·�
 | 파일 | 역할 |
 |---|---|
 | `handler.py` | RunPod 서버리스 핸들러 — 입력 검증 → InfiniteTalk 4스텝 생성 → Real-ESRGAN 1080p 업스케일 → R2/b64 반환 |
-| `Dockerfile` | 공식 InfiniteTalk 저장소 + ffmpeg + runpod SDK + Real-ESRGAN 설치 이미지 |
+| `it_runtime.py` | in-process 실행기 — 워커 프로세스에 파이프라인을 상주시킨다(warm cache) |
+| `patches/apply_infinitetalk_patches.py` | 빌드 때 InfiniteTalk 소스에 적용하는 호환·속도 패치(멱등) |
+| `Dockerfile` | 공식 InfiniteTalk 저장소 + ffmpeg + runpod SDK + Real-ESRGAN + flash_attn(prebuilt 휠) + 패치 이미지 |
 
 클론스튜디오 쪽 게이트웨이는 `services/api/app/console/infinitetalk_gateway.py` 다.
 게이트웨이가 음성을 15~20초 조각으로 나눠 병렬 제출하고, 이 워커가 조각마다 1080p MP4를
@@ -49,11 +79,14 @@ LatentSync 1.6(512px)이 입만 따로 놀던 한계를 넘어, 입·턱·볼·�
 성공 응답 (`output`)
 
 ```json
-{"version": "infinitetalk-4step-720p-esrgan-1080p-v1",
+{"version": "infinitetalk-4step-720p-esrgan-1080p-v2",
  "model": "Wan2.1 InfiniteTalk 14B (LightX2V 4-step FP8) + Real-ESRGAN",
  "steps": 4, "size": "720p", "seed": 42,
  "width": 1920, "height": 1080, "fps": 25, "duration": 18.0, "frames": 450, "bytes": 8123456,
  "processing_time": 143.2, "upscale": "1080p", "upscale_engine": "realesrgan_x4v3",
+ "esrgan_outscale": 1.5, "teeth_soften": true, "esrgan_frames": 450, "face_boxes": 450,
+ "timings": {"engine_cache_hit": false, "engine_load_s": 412.4, "diffusion_s": 928.1, "save_720p_s": 5.9, "upscale_1080p_s": 93.9},
+ "warm_cache": {"enabled": true, "inprocess": true, "engine_cache_hit": false},
  "video_url": "https://…", "r2_key": "renders/infinitetalk/…/out.mp4"}
 ```
 
