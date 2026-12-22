@@ -11,6 +11,15 @@ v3 (2026-12-22): ① 치아 보완 — 입 안쪽(치아) 마스크를 좁히고
 별칭 `generation_scale`·`size`) 옵션 — 480p 로 빠르게 생성한 뒤 Real-ESRGAN 으로
 1920×1080 업스케일하는 고속 경로(480p 전용 LightX2V LoRA 가 볼륨에 있으면 자동 사용).
 
+v4 (2026-12-22): ① 얼굴 가로 눌림 제거 — 480p 버킷(896×448, 2:1)을 1920×960 으로 키우다
+세로만 1080 으로 스트레치해 11.1% 가로 눌림이 생기던 v3 를 고친다. 이제 업스케일 배율은
+`max(1920/src_w, 1080/src_h)`(896×448 → 2.4108 → 2160×1080)로 '덮기(cover)'를 맞추고,
+ffmpeg 인코딩에서 `force_original_aspect_ratio=increase,crop=1920:1080` 중앙 crop 만 한다
+(종횡비 오차 0.0%, 생성 버킷의 2:1 중앙 crop 은 원본 16:9 구도를 그대로 되살린다).
+② 코끝 네모 경계 제거 — 입 ROI 직사각형 경계에서 정확히 0 으로 떨어지는 타원형 2D 윈도우를
+마스크에 곱해 ROI 상단(y 0.56, 코끝 부근)의 직사각형 자국을 없앤다. ③ 치아 페더를 넓히고
+마스크 안에서만 약한 가우시안 엣지 소프트닝을 더해 0.52초 치아 경계의 각짐을 완화한다.
+
 계약(클론스튜디오 `services/api/app/console/infinitetalk_gateway.py` 와 같은 모양)
   입력  cond_video_url | cond_video_b64 : 인물 사진 또는 모션 베이스 영상(mp4)
         audio_url | audio_b64           : 조각 음성(wav/mp3)
@@ -38,6 +47,7 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -47,7 +57,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-WORKER_VERSION = "infinitetalk-4step-480p-720p-esrgan-1080p-v3"
+WORKER_VERSION = "infinitetalk-4step-480p-720p-esrgan-1080p-v4"
 MODEL_NAME = "Wan2.1 InfiniteTalk 14B (LightX2V 4-step FP8) + Real-ESRGAN"
 
 _BAKED_REPO_DIR = Path("/opt/InfiniteTalk")
@@ -130,6 +140,10 @@ SIZE_ALIASES = {
 DEFAULT_UPSCALE = "1080p"
 UPSCALE_OPTIONS = ("1080p", "off")
 UPSCALE_WH = {1920, 1080}
+# v4: 비등방 스트레치 금지 — 1920×1080 을 "덮게(cover)" 키운 뒤 중앙 crop 만 한다(종횡비 오차 0%).
+ENCODE_FILTER_1080P = (
+    "scale=1920:1080:flags=lanczos:force_original_aspect_ratio=increase,crop=1920:1080,setsar=1"
+)
 DEFAULT_FPS = 25
 DEFAULT_MOTION_FRAME = 9
 MAX_AUDIO_SECONDS = 30.0
@@ -144,7 +158,8 @@ COMFY_STEPS = 4
 # v1 은 outscale=2.0(2560×1408) 으로 줄인 뒤 ffmpeg 로 1920×1080 으로 한 번 더 줄였다.
 # v2 는 1.5배(1920×1056)로 바로 뽑아 재표본을 한 단계 줄인다.
 # v3: 기본은 원본 폭 기준 동적 outscale(1920/src_width, 720p≈1.5 · 480p≈2.31).
-#     env INFINITETALK_ESRGAN_OUTSCALE 를 주면 그 값을 고정으로 쓴다.
+# v4: cover 기준 — max(1920/src_w, 1080/src_h) 로 둘 다 덮게 키워(896×448 → 2.4108 → 2160×1080)
+#     ffmpeg 에서 중앙 crop 만 한다(비등방 스트레치 0). env 값이 있으면 그대로 고정.
 _ESRGAN_OUTSCALE_ENV = (os.environ.get("INFINITETALK_ESRGAN_OUTSCALE") or "").strip()
 ESRGAN_OUTSCALE = float(_ESRGAN_OUTSCALE_ENV) if _ESRGAN_OUTSCALE_ENV else None
 ESRGAN_OUTSCALE_MIN = 1.0
@@ -166,7 +181,7 @@ TEETH_HIGHLIGHT_ROLL = float(os.environ.get("INFINITETALK_TEETH_HIGHLIGHT_ROLL",
 # 마스크 안에서만 쓰는 로컬 대비 압축 강도(0~1)·가우시안 반경(px at 1080p)·마스크 페더 반경
 TEETH_LOCAL_CONTRAST = float(os.environ.get("INFINITETALK_TEETH_LOCAL_CONTRAST", "0.40"))
 TEETH_LOCAL_SIGMA = float(os.environ.get("INFINITETALK_TEETH_LOCAL_SIGMA", "4.0"))
-TEETH_MASK_FEATHER = float(os.environ.get("INFINITETALK_TEETH_MASK_FEATHER", "1.8"))
+TEETH_MASK_FEATHER = float(os.environ.get("INFINITETALK_TEETH_MASK_FEATHER", "2.6"))  # v3 1.8→2.6
 # 치아의 푸른 흰색을 줄이는 미세한 따뜻한 틴트(B 채널 감쇠 비율)
 TEETH_WARM_TINT = float(os.environ.get("INFINITETALK_TEETH_WARM_TINT", "0.035"))
 # 윗입술 그림자(위쪽)·입꼬리 음영(양옆)을 마스크 안에서만 살짝 준다 — 평평한 덩어리 대신 입체감.
@@ -177,6 +192,21 @@ TEETH_ROI_X0 = 0.24
 TEETH_ROI_X1 = 0.76
 TEETH_ROI_Y0 = 0.56
 TEETH_ROI_Y1 = 0.86
+# ── v4: ROI 직사각형 경계 제거용 타원형 2D 윈도우 ──
+# 입(치아)은 얼굴 상자 기준 x 0.42~0.58 · y 0.78~0.83, 코끝 하이라이트는 y 0.56~0.64 에 있다.
+# 타원 지지영역(y 0.70~0.86)이 코끝을 완전히 비켜 가고, ROI 경계(위 y0=0.56·좌우·아래)에서는
+# 정확히 0 으로 떨어진다 → 직사각형 경계 스텝이 1픽셀도 남지 않는다.
+TEETH_WINDOW_ENABLE = os.environ.get("INFINITETALK_TEETH_WINDOW", "1") != "0"
+TEETH_WINDOW_CX = float(os.environ.get("INFINITETALK_TEETH_WINDOW_CX", "0.50"))  # 얼굴 상자 기준
+TEETH_WINDOW_CY = float(os.environ.get("INFINITETALK_TEETH_WINDOW_CY", "0.78"))
+TEETH_WINDOW_RX = float(os.environ.get("INFINITETALK_TEETH_WINDOW_RX", "0.20"))  # 얼굴 폭 대비
+TEETH_WINDOW_RY = float(os.environ.get("INFINITETALK_TEETH_WINDOW_RY", "0.08"))  # 얼굴높이 대비
+TEETH_WINDOW_INNER = float(os.environ.get("INFINITETALK_TEETH_WINDOW_INNER", "0.60"))  # r≤inner→1
+# ROI 테두리에서 0 으로 페더되는 폭(ROI 짧은 변 대비 비율) — 경계 링 픽셀은 정확히 0.
+TEETH_WINDOW_EDGE_FRAC = float(os.environ.get("INFINITETALK_TEETH_WINDOW_EDGE_FRAC", "0.08"))
+# v4: 치아 마스크 안에서만 쓰는 약한 엣지 소프트닝(각진 경계 완화) — 입술·피부는 마스크 밖이라 불변.
+TEETH_EDGE_SOFTEN = float(os.environ.get("INFINITETALK_TEETH_EDGE_SOFTEN", "0.30"))
+TEETH_EDGE_SIGMA = float(os.environ.get("INFINITETALK_TEETH_EDGE_SIGMA", "1.1"))
 
 
 class WorkerInputError(ValueError):
@@ -612,6 +642,18 @@ def generate_video(job: JobInput, workdir: Path) -> tuple[Path, dict[str, Any]]:
     return raw, stats
 
 
+def _cover_outscale(src_w: int, src_h: int) -> float:
+    """1920×1080 을 덮는 업스케일 배율(v4).
+
+    896×448 → max(1920/896, 1080/448)=2.4107… → 넷째 자리 올림 2.4108 → 2160×1080(cover).
+    1280×720 → 1.5 → 1920×1080(딱 맞음, crop 0).
+    """
+    if src_w <= 0 or src_h <= 0:
+        return 1.5
+    cover = max(1920.0 / float(src_w), 1080.0 / float(src_h))
+    return math.ceil(cover * 10000.0) / 10000.0
+
+
 def upscale_video(
     source: Path, target: Path, *, upscale: str, allow_lanczos_fallback: bool
 ) -> dict[str, Any]:
@@ -628,13 +670,17 @@ def upscale_video(
         return {"upscale": "off", "upscale_engine": "none"}
     engine = "realesrgan_x4v3"
     frame_stats: dict[str, Any] | None = None
-    # v3: 생성 해상도(720p/480p)에 맞춰 outscale 을 정한다 — 원본 폭을 1920 으로 키우는 배율.
+    # v4: 1920 폭이 아니라 1920×1080 을 "덮는" 배율 — max(1920/src_w, 1080/src_h).
+    #     896×448 → 2.4108 → 2160×1080 (가로 눌림 0%), 1280×720 → 1.5 → 1920×1080.
+    #     RealESRGANer 가 int(w*outscale) 로 잘라 1px 모자라지 않도록 넷째 자리 올림한다.
     src_info = probe_video(source)
     src_w = int(src_info.get("width") or 0)
+    src_h = int(src_info.get("height") or 0)
     outscale = ESRGAN_OUTSCALE
     if outscale is None:
-        outscale = 1.5 if src_w <= 0 else round(1920.0 / float(src_w), 4)
+        outscale = _cover_outscale(src_w, src_h)
     outscale = max(ESRGAN_OUTSCALE_MIN, min(ESRGAN_OUTSCALE_MAX, outscale))
+    esrgan_wh = [int(src_w * outscale), int(src_h * outscale)] if src_w > 0 and src_h > 0 else None
     try:
         frames_dir = source.parent / "esrgan_frames"
         out_dir = source.parent / "esrgan_out"
@@ -664,11 +710,22 @@ def upscale_video(
     return {
         "upscale": upscale,
         "upscale_engine": engine,
-        "source_wh": [src_w, int(src_info.get("height") or 0)],
+        "source_wh": [src_w, src_h],
         "target_wh": sorted(UPSCALE_WH, reverse=True),
         "esrgan_outscale": outscale,
+        "esrgan_wh": esrgan_wh,
+        "encode_filter": ENCODE_FILTER_1080P,
+        "aspect_mode": "cover_crop_center",
         "teeth_soften": True,
-        "teeth_soften_version": "v3",
+        "teeth_soften_version": "v4",
+        "teeth_window": {
+            "ellipse": [TEETH_WINDOW_CX, TEETH_WINDOW_CY, TEETH_WINDOW_RX, TEETH_WINDOW_RY],
+            "inner": TEETH_WINDOW_INNER,
+            "edge_frac": TEETH_WINDOW_EDGE_FRAC,
+            "mask_feather": TEETH_MASK_FEATHER,
+            "edge_soften": TEETH_EDGE_SOFTEN,
+            "edge_sigma": TEETH_EDGE_SIGMA,
+        },
         **(frame_stats or {}),
     }
 
@@ -704,14 +761,18 @@ def _detect_face_box(image: Any) -> tuple[int, int, int, int] | None:
 def _soften_teeth_highlights(
     out: Any, base: Any, face_box: tuple[int, int, int, int] | None
 ) -> Any:
-    """ESRGAN 결과의 입 안쪽(치아) 영역만 보정한다(v3).
+    """ESRGAN 결과의 입 안쪽(치아) 영역만 보정한다(v4).
 
     v2 는 밝고 채도 낮은 픽셀을 하이라이트 니(0.80) 위에서 눌렀으나 0.36초 같은 순간에
     치아가 흰 덩어리로 남았다. v3 는 입 안쪽 ROI 를 좁히고 마스크 가장자리를 페더링한 뒤
-      1) 원본 리사이즈(base) 쪽으로 더 섞고(최대 0.78)
+      1) 원본 리사이즈(base) 쪽으로 더 섞고(최대 0.82)
       2) 마스크 안에서만 로컬 대비를 압축해(가우시안 4px 기준) 덩어리진 명암을 평탄화하고
-      3) 하이라이트 소프트 숄더(니 0.70 · 롤 0.80)로 아이보리 톤 상한을 낮추고
+      3) 하이라이트 소프트 숄더(니 0.70 · 롤 0.85)로 아이보리 톤 상한을 낮추고
       4) 푸른 흰색을 줄이는 미세한 따뜻한 틴트를 준다.
+    v4 는 ① ROI 직사각형 경계에서 정확히 0 이 되는 타원형 2D 윈도우(코끝 하이라이트 구간은
+    가중치 0)를 마스크에 곱해 '코끝 네모 경계' 자국을 없앤다. ② 마스크 페더를 1.8→2.6px 로
+    넓히고 마스크 안에서만 약한 가우시안 엣지 소프트닝(σ 1.1px · 30%)을 더해 0.52초 치아
+    경계의 각짐을 완화한다.
     마스크(밝고 중성인 입 안쪽) 밖 — 입술 윤곽·피부·배경 — 은 손대지 않는다.
     """
 
@@ -744,6 +805,20 @@ def _soften_teeth_highlights(
     if TEETH_MASK_FEATHER > 0.0:
         mask = cv2.GaussianBlur(mask, (0, 0), TEETH_MASK_FEATHER)
     mask = np.clip(mask, 0.0, 1.0)
+    # v4: ROI 직사각형 경계 제거 — 타원형 2D 윈도우(경계에서 정확히 0, 코끝 구간은 0).
+    if TEETH_WINDOW_ENABLE:
+        rh, rw = mask.shape
+        ys = np.arange(y0, y1, dtype=np.float32)[:, None]
+        xs = np.arange(x0, x1, dtype=np.float32)[None, :]
+        ux = (xs - (fx + TEETH_WINDOW_CX * fw)) / max(1.0, TEETH_WINDOW_RX * fw)
+        uy = (ys - (fy + TEETH_WINDOW_CY * fh)) / max(1.0, TEETH_WINDOW_RY * fh)
+        rad = np.sqrt(ux * ux + uy * uy)
+        win = 1.0 - _smoothstep(np, TEETH_WINDOW_INNER, 1.0, rad)
+        di = np.minimum(np.arange(rh), rh - 1 - np.arange(rh)).astype(np.float32)[:, None]
+        dj = np.minimum(np.arange(rw), rw - 1 - np.arange(rw)).astype(np.float32)[None, :]
+        edge_px = max(1.0, TEETH_WINDOW_EDGE_FRAC * float(min(rh, rw)))
+        win = win * _smoothstep(np, 0.0, edge_px, np.minimum(di, dj))
+        mask = (mask * win).astype(np.float32)
     m3 = mask[..., None]
     # 1) ESRGAN 결과를 원본 리사이즈(base) 쪽으로 섞어 과샤프닝 완화
     blended = roi * (1.0 - m3 * TEETH_BLEND_MAX) + base_roi * (m3 * TEETH_BLEND_MAX)
@@ -769,6 +844,10 @@ def _soften_teeth_highlights(
         side_w = _smoothstep(np, 0.55, 1.0, np.abs(xn))
         shade = 1.0 - mask * (TEETH_TOP_SHADE * top_w + TEETH_SIDE_SHADE * side_w)
         blended *= shade[..., None]
+    # 6) v4: 치아 마스크 안에서만 약한 가우시안 엣지 소프트닝 — 각진 치아 경계 완화
+    if TEETH_EDGE_SOFTEN > 0.0 and TEETH_EDGE_SIGMA > 0.0:
+        soft = cv2.GaussianBlur(blended, (0, 0), TEETH_EDGE_SIGMA)
+        blended = blended * (1.0 - m3 * TEETH_EDGE_SOFTEN) + soft * (m3 * TEETH_EDGE_SOFTEN)
     result = out.copy()
     result[y0:y1, x0:x1] = np.round(np.clip(blended, 0.0, 1.0) * 255.0).astype(np.uint8)
     return result
@@ -782,6 +861,7 @@ def _run_realesrgan_frames(
     v2: outscale 1.5(1280×704 → 1920×1056)로 재표본을 한 단계 줄이고,
     전역 14% + 입·치아 하이라이트 최대 65%를 원본 리사이즈와 블렌드해 과샤프닝을 완화한다.
     v3: outscale 을 원본 폭에 맞춰 동적(720p≈1.5 · 480p≈2.31)으로 쓰고 치아 보정을 강화한다.
+    v4: cover outscale(max(1920/w, 1080/h), 896×448 → 2160×1080)로 키운 뒤 ffmpeg 에서 중앙 crop.
     """
     import numpy as np  # noqa: PLC0415
     import torch  # noqa: PLC0415 - GPU 실행 시에만 import
@@ -832,7 +912,7 @@ def _run_realesrgan_frames(
         base.close()
         frames += 1
     print(
-        f"[esrgan] frames={frames} faces={faces} outscale={use_outscale} teeth=v3",
+        f"[esrgan] frames={frames} faces={faces} outscale={use_outscale} teeth=v4",
         flush=True,
     )
     return {"esrgan_frames": frames, "face_boxes": faces}
@@ -859,7 +939,7 @@ def _encode_frames_to_1080p(frames_dir: Path, source: Path, target: Path) -> Non
             "-map",
             "1:a:0?",
             "-vf",
-            "scale=1920:1080:flags=lanczos,setsar=1",
+            ENCODE_FILTER_1080P,
             "-c:v",
             "libx264",
             "-preset",
@@ -898,7 +978,7 @@ def _ffmpeg_scale_1080p(source: Path, target: Path) -> None:
             "-i",
             str(source),
             "-vf",
-            "scale=1920:1080:flags=lanczos,setsar=1",
+            ENCODE_FILTER_1080P,
             "-c:v",
             "libx264",
             "-preset",
