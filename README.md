@@ -20,7 +20,27 @@ GitHub Actions 표준 러너(0원)로 빌드·푸시한다.
 - 응답에 `face_restore`, `codeformer_frames`, `codeformer_skipped`, `codeformer_fidelity`, `codeformer_blend` 추가
   (`off` 이면 `face_restore: "off"` 만 추가되고 v4 필드는 그대로다).
 - 로컬 단위 테스트: `python3 tests/test_v5_face_restore.py` (4/4 — 입력 검증·가중치 자동 다운로드·mock E2E off
-  픽셀 동일·복원 국소성·실패 시 lanczos 폴백 금지).
+  픽셀 동일·복원 국소성·실패 시 lanczos 폴백 금지). `tests/test_v4_pipeline.py` 5/5 회귀 없음.
+- **v5 빌드·배포** — GitHub Actions run **50976735478** 성공(04:58:46Z → 05:06:16Z, 7m30s), commit `967a64e`
+  → `latest` = `sha-967a64ebe944948c759ae60d3bd29d57f5634716`, index digest
+  `sha256:f79b8ef92b8efb1f1a8405e3932b653b37332394940e9adba7ca143c9d79782e`. 엔드포인트 `qn8nlp65xbf95k` **version 6**
+  (2026-12-22T05:19:06Z PATCH). 롤백: `ghcr.io/daehaninfo/infinitetalk-1080p:sha-44241e3c080a80d892151826fcab5c635b2ca6cc`(v4).
+  CodeFormer 가중치 3종은 네트워크 볼륨 `/runpod-volume/weights/codeformer/` 에 sha256 검증 후 적재(임시 CPU Pod 삭제, Pod 0).
+- **① v4 hq(720p) 실측** (version 5 · 같은 입력·seed 42 · `resolution=720p`): job `8b609027-775e-4c22-b613-e069d7039894-u2`
+  COMPLETED — delay 31.7초 · execution **1,499.7초(25.0분)** · diffusion 947.0 / engine_load 424.4 / upscale 97.0초 ·
+  source 1280×704 → outscale 1.5341 → 1963×1080 → 1920×1080 crop · 141프레임 5.696초 · 4,882,080B · 6.86Mbps ·
+  비용 **$0.764**(임시 CPU Pod 포함).
+- **② v5 CodeFormer(480p) 실측** (`resolution=480p` · `face_restore=codeformer` · `fidelity=0.65` · `blend=0.85`):
+  job `fb99ce56-74ee-474f-a459-c94cf9d07813-u1` COMPLETED — delay 111.3초 · execution **923.2초(15.4분)** ·
+  diffusion 352.5 / engine_load 445.7 / **upscale 98.7초**(v4 64.4초 + CodeFormer 34.3초 ≈ 0.24초/프레임) ·
+  `codeformer_frames` 141/141 · skipped 0 · 1920×1080 141프레임 5.696초 · 4,797,732B · 6.74Mbps · 오디오 정합 0.9999@0.0ms · 비용 **$0.538**.
+  잔액 11.3457 → 10.0443 (**총 $1.301**), 임시 Pod 0, 유휴 과금 0.
+- **3종 육안 평가**(0.36·0.52·0.84초, `downloads/infinitetalk-v4-vs-hq-vs-v5-compare.jpg` · `…-mouth-zoom.jpg`):
+  v5 는 0.52초 치아 각진 흰 덩어리가 자연스러운 앞니 2개로 정리되고(치아 밝은 픽셀 >170: 0.36/0.52/0.84초 1,582/1,201/794 →
+  2,558/1,709/1,569, 215 초과 비율 1.7~6.3% → 0%), 코끝·얼굴 마스크 경계 자국 없음(육안), 안경테·눈매 윤곽이 또렷해졌다. 본인 얼굴 닮음 유지
+  (영상 밖 얼굴 상관 0.9994, 얼굴 안 변경만). 피부는 CodeFormer 가 노이즈를 정리해 얼굴 전체 라플라시안 분산은 낮아질 수 있음
+  (v4 136.6/172.2/205.7 → v5 118.7/151.3/125.1; 눈띠 기준 0.36초 215→260 · 0.52초 313→346).
+  v4 hq 720p 는 선명도가 가장 높지만(388~395) 0.36초 치아 경계 각짐이 남고 v5 대비 비용 1.42배·시간 1.62배.
 
 ## v4 (2026-12-22) — 비율고정(가로 눌림 제거) · 코끝 네모 경계 제거 · 치아 페더
 
