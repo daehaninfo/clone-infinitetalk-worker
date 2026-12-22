@@ -3,6 +3,25 @@
 공개 저장소 `daehaninfo/clone-infinitetalk-worker` — GHCR 이미지 `ghcr.io/daehaninfo/infinitetalk-1080p` 를
 GitHub Actions 표준 러너(0원)로 빌드·푸시한다.
 
+## v5 (2026-12-22) — CodeFormer 얼굴 전용 복원(`face_restore`)
+
+- **`face_restore` 옵션** — `"off"`(기본, v4 와 100% 동일) 또는 `"codeformer"`. Real-ESRGAN 업스케일 프레임의
+  얼굴 영역에만 공식 CodeFormer(sczhou/CodeFormer, 신경망 정의를 `codeformer/` 에 vendored — basicsr 레지스트리 의존 제거)를
+  가볍게 적용한다. 얼굴 검출·5점 랜드마크 정렬·역합성은 facexlib 0.3.0 `FaceRestoreHelper`(RetinaFace resnet50,
+  512×512, `use_parse=False`)를 그대로 쓴다. 프레임마다 `only_center_face=True` 로 얼굴 1개만 복원한다.
+- **`face_restore_fidelity`** (별칭 `fidelity_weight`, 기본 **0.65**) — CodeFormer `w`. 1 에 가까울수록 원본 입력에
+  충실하고 0 에 가까울수록 코드북 사전 쪽으로 간다. 본인 얼굴 변형을 막으려면 0.65~0.7.
+- **`face_restore_blend`** (기본 **0.85**) — 복원 결과를 원본 ESRGAN 프레임과 섞는 비율. 얼굴 마스크 안에서만
+  차이가 나므로 배경·옷·목은 변하지 않는다(원본 15% 를 남겨 과복원 방지).
+- **가중치 3종 자동 준비** — `face_restore.py` 가 `/runpod-volume/weights/codeformer/` 에
+  `codeformer.pth`(376,637,898B) · `detection_Resnet50_Final.pth`(109,497,761B) · `parsing_parsenet.pth`(85,331,193B)이
+  없거나 크기·sha256 이 다르면 공식 GitHub 릴리스에서 1회 내려받아 `.part` → 검증 → 원자적 교체한다.
+- `face_restore != "off"` 는 `upscale="1080p"` 와 함께만 쓸 수 있다(`face_restore_upscale_off` 오류).
+- 응답에 `face_restore`, `codeformer_frames`, `codeformer_skipped`, `codeformer_fidelity`, `codeformer_blend` 추가
+  (`off` 이면 `face_restore: "off"` 만 추가되고 v4 필드는 그대로다).
+- 로컬 단위 테스트: `python3 tests/test_v5_face_restore.py` (4/4 — 입력 검증·가중치 자동 다운로드·mock E2E off
+  픽셀 동일·복원 국소성·실패 시 lanczos 폴백 금지).
+
 ## v4 (2026-12-22) — 비율고정(가로 눌림 제거) · 코끝 네모 경계 제거 · 치아 페더
 
 - **얼굴 가로 눌림 11.1% 제거** — v3 는 480p 버킷 프레임(896×448, 2:1)을 `outscale = 1920/896 = 2.1429` 로 1920×960 으로 키운 뒤
@@ -77,7 +96,9 @@ LatentSync 1.6(512px)이 입만 따로 놀던 한계를 넘어, 입·턱·볼·�
 
 | 파일 | 역할 |
 |---|---|
-| `handler.py` | RunPod 서버리스 핸들러 — 입력 검증 → InfiniteTalk 4스텝 생성 → Real-ESRGAN 1080p 업스케일 → R2/b64 반환 |
+| `handler.py` | RunPod 서버리스 핸들러 — 입력 검증 → InfiniteTalk 4스텝 생성 → Real-ESRGAN 1080p 업스케일(+옵션 CodeFormer) → R2/b64 반환 |
+| `face_restore.py` | v5 CodeFormer 얼굴 복원 — 가중치 검증·자동 다운로드, facexlib 정렬/역합성, blend |
+| `codeformer/` | 공식 sczhou/CodeFormer 신경망 정의 vendored (`codeformer_arch.py`·`vqgan_arch.py`, basicsr 의존 제거) |
 | `it_runtime.py` | in-process 실행기 — 워커 프로세스에 파이프라인을 상주시킨다(warm cache) |
 | `patches/apply_infinitetalk_patches.py` | 빌드 때 InfiniteTalk 소스에 적용하는 호환·속도 패치(멱등) |
 | `Dockerfile` | 공식 InfiniteTalk 저장소 + ffmpeg + runpod SDK + Real-ESRGAN + flash_attn(prebuilt 휠) + 패치 이미지 |
@@ -98,8 +119,11 @@ LatentSync 1.6(512px)이 입만 따로 놀던 한계를 넘어, 입·턱·볼·�
 | `duration_seconds` | 아니오 | ffprobe 실측 | 조각 길이(최대 25초) |
 | `prompt` | 아니오 | 차분한 강의 상황 영문 프롬프트 | Wan 텍스트 프롬프트 |
 | `steps` | 아니오 | `4` | 4~8 (LightX2V 4스텝 LoRA 사용) |
-| `size` | 아니오 | `720p` | 720p(1280×720) 고정 |
+| `resolution` (별칭 `generation_scale`·`size`) | 아니오 | `720p` | `720p`(1280×720) 또는 `480p`(896×448 버킷→업스케일) |
 | `upscale` | 아니오 | `1080p` | `1080p`(1920×1080) 또는 `off` |
+| `face_restore` | 아니오 | `off` | `codeformer` 면 업스케일 프레임의 얼굴만 CodeFormer 로 복원(v5, `upscale=1080p` 전용) |
+| `face_restore_fidelity` (별칭 `fidelity_weight`) | 아니오 | `0.65` | CodeFormer `w` 0~1 — 높을수록 원본 얼굴에 충실 |
+| `face_restore_blend` | 아니오 | `0.85` | 복원 결과를 원본 ESRGAN 프레임과 섞는 비율 0~1(얼굴 마스크 안에서만) |
 | `seed` | 아니오 | `42` | 재현용 시드 |
 | `fps` | 아니오 | `25` | 15~30 |
 | `motion_frame` | 아니오 | `9` | InfiniteTalk 스트리밍 모션 프레임 |
@@ -147,6 +171,13 @@ huggingface-cli download Kijai/WanVideo_comfy \
 # Real-ESRGAN compact (x4v3) — 1080p 업스케일
 huggingface-cli download ai-forever/Real-ESRGAN realesr-general-x4v3.pth \
   --local-dir /runpod-volume/weights/realesrgan
+
+# v5 CodeFormer 얼굴 복원(옵션) — 공식 GitHub 릴리스 3종. 없으면 워커가 첫 사용 때 자동으로 받는다.
+mkdir -p /runpod-volume/weights/codeformer && cd /runpod-volume/weights/codeformer
+curl -L -o codeformer.pth https://github.com/sczhou/CodeFormer/releases/download/v0.1.0/codeformer.pth
+curl -L -o detection_Resnet50_Final.pth https://github.com/xinntao/facexlib/releases/download/v0.1.0/detection_Resnet50_Final.pth
+curl -L -o parsing_parsenet.pth https://github.com/xinntao/facexlib/releases/download/v0.2.2/parsing_parsenet.pth
+# sha256: codeformer 1009e537…a5684b7 · detection 6d1de9c2…a5a16d · parsing 3d558d8d…920de2
 ```
 
 FP8 양자화 모델은 공식 README "Run with the quantization model" 그대로
@@ -187,8 +218,9 @@ FP8 양자화 모델은 공식 README "Run with the quantization model" 그대�
 ## 로컬 검증
 
 ```bash
-# 워커 단독(v4: cover 배율·중앙 crop·치아 타원 윈도우) — GPU·torch 불필요
+# 워커 단독(v4: cover 배율·중앙 crop·치아 타원 윈도우 / v5: CodeFormer 입력·가중치·mock E2E) — GPU·torch 불필요
 python3 tests/test_v4_pipeline.py
+python3 tests/test_v5_face_restore.py
 
 cd /workspace/projects/clone-studio
 python3 -m ruff check workers/infinitetalk-1080p/handler.py

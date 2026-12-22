@@ -20,6 +20,13 @@ ffmpeg 인코딩에서 `force_original_aspect_ratio=increase,crop=1920:1080` 중
 마스크에 곱해 ROI 상단(y 0.56, 코끝 부근)의 직사각형 자국을 없앤다. ③ 치아 페더를 넓히고
 마스크 안에서만 약한 가우시안 엣지 소프트닝을 더해 0.52초 치아 경계의 각짐을 완화한다.
 
+v5 (2026-12-22): ① `face_restore` 옵션("off" 기본 | "codeformer") — Real-ESRGAN 업스케일이 끝난
+프레임의 얼굴 영역에만 CodeFormer(공식 sczhou/CodeFormer, `codeformer/` 에 vendored)를 가볍게 적용한다.
+`face_restore_fidelity`(w, 기본 0.65, 별칭 `fidelity_weight`)로 원본 얼굴 충실도를, `face_restore_blend`
+(기본 0.85)로 복원 결과를 원본 ESRGAN 프레임과 섞는 비율을 정한다. 얼굴 검출·정렬은 facexlib
+RetinaFace(5점 랜드마크) → 512×512 → CodeFormer → 역변환 마스크 합성. `off` 이면 v4 와 100% 동일하다.
+가중치 3종은 `/runpod-volume/weights/codeformer/` 에 없으면 1회 자동 다운로드한다(face_restore.py).
+
 계약(클론스튜디오 `services/api/app/console/infinitetalk_gateway.py` 와 같은 모양)
   입력  cond_video_url | cond_video_b64 : 인물 사진 또는 모션 베이스 영상(mp4)
         audio_url | audio_b64           : 조각 음성(wav/mp3)
@@ -27,6 +34,8 @@ ffmpeg 인코딩에서 `force_original_aspect_ratio=increase,crop=1920:1080` 중
         prompt (선택)                    : 강의 상황 영문 프롬프트
         steps (기본 4), resolution ("480p"|"720p", 기본 720p; `generation_scale`·`size` 별칭),
         upscale ("1080p" | "off"), seed (42), fps (25), motion_frame (9),
+        face_restore ("off" 기본 | "codeformer"), face_restore_fidelity (0.65, 별칭 fidelity_weight),
+        face_restore_blend (0.85),
         audio_guide_scale (2.0), text_guide_scale (1.0), sample_shift (5.0),
         return_mode ("url" | "b64"), r2_key (url 반환 시)
   출력  COMPLETED일 때 output = {video_url | video_b64, width, height, fps, duration,
@@ -57,7 +66,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-WORKER_VERSION = "infinitetalk-4step-480p-720p-esrgan-1080p-v4"
+WORKER_VERSION = "infinitetalk-4step-480p-720p-esrgan-1080p-v5-codeformer"
 MODEL_NAME = "Wan2.1 InfiniteTalk 14B (LightX2V 4-step FP8) + Real-ESRGAN"
 
 _BAKED_REPO_DIR = Path("/opt/InfiniteTalk")
@@ -207,6 +216,29 @@ TEETH_WINDOW_EDGE_FRAC = float(os.environ.get("INFINITETALK_TEETH_WINDOW_EDGE_FR
 # v4: 치아 마스크 안에서만 쓰는 약한 엣지 소프트닝(각진 경계 완화) — 입술·피부는 마스크 밖이라 불변.
 TEETH_EDGE_SOFTEN = float(os.environ.get("INFINITETALK_TEETH_EDGE_SOFTEN", "0.30"))
 TEETH_EDGE_SIGMA = float(os.environ.get("INFINITETALK_TEETH_EDGE_SIGMA", "1.1"))
+# ── v5: CodeFormer 얼굴 전용 복원(옵션) ──
+# face_restore="off"(기본) 이면 v4 와 100% 동일(모듈 import·가중치 접근 없음).
+FACE_RESTORE_OPTIONS = ("off", "codeformer")
+FACE_RESTORE_ALIASES = {
+    "": "off",
+    "off": "off",
+    "none": "off",
+    "false": "off",
+    "0": "off",
+    "codeformer": "codeformer",
+    "cf": "codeformer",
+}
+DEFAULT_FACE_RESTORE = "off"
+DEFAULT_FACE_RESTORE_FIDELITY = 0.65  # CodeFormer w — 1 에 가까울수록 본인 얼굴에 충실
+DEFAULT_FACE_RESTORE_BLEND = 0.85  # 복원 결과를 원본 ESRGAN 프레임과 섞는 비율(얼굴 마스크 안에서만)
+CODEFORMER_DIR = Path(
+    os.environ.get("INFINITETALK_CODEFORMER_DIR", "/runpod-volume/weights/codeformer")
+)
+FACE_RESTORE_AUTO_DOWNLOAD = os.environ.get("INFINITETALK_CODEFORMER_AUTO_DOWNLOAD", "1") != "0"
+
+
+class FaceRestoreError(RuntimeError):
+    """CodeFormer 얼굴 복원 실패 — ESRGAN 재시도·lanczos 폴백으로 숨기지 않는다."""
 
 
 class WorkerInputError(ValueError):
@@ -306,6 +338,9 @@ class JobInput:
     return_mode: str
     r2_key: str
     allow_lanczos_fallback: bool
+    face_restore: str = DEFAULT_FACE_RESTORE
+    face_restore_fidelity: float = DEFAULT_FACE_RESTORE_FIDELITY
+    face_restore_blend: float = DEFAULT_FACE_RESTORE_BLEND
 
 
 def _clamp_float(value: Any, fallback: float, *, low: float, high: float) -> float:
@@ -364,6 +399,23 @@ def parse_input(event: Any, workdir: Path) -> JobInput:
     upscale = str(data.get("upscale") or DEFAULT_UPSCALE).strip().lower()
     if upscale not in UPSCALE_OPTIONS:
         raise WorkerInputError("upscale_invalid", "upscale 은 1080p 또는 off 입니다.")
+    raw_face_restore = str(data.get("face_restore") or "").strip().lower()
+    face_restore = FACE_RESTORE_ALIASES.get(raw_face_restore, "")
+    if face_restore not in FACE_RESTORE_OPTIONS:
+        raise WorkerInputError("face_restore_invalid", "face_restore 은 off 또는 codeformer 입니다.")
+    if face_restore != "off" and upscale == "off":
+        raise WorkerInputError(
+            "face_restore_upscale_off", "face_restore=codeformer 는 upscale=1080p 와 함께만 쓸 수 있습니다."
+        )
+    fidelity_raw = data.get("face_restore_fidelity")
+    if fidelity_raw is None:
+        fidelity_raw = data.get("fidelity_weight")
+    face_restore_fidelity = _clamp_float(
+        fidelity_raw, DEFAULT_FACE_RESTORE_FIDELITY, low=0.0, high=1.0
+    )
+    face_restore_blend = _clamp_float(
+        data.get("face_restore_blend"), DEFAULT_FACE_RESTORE_BLEND, low=0.0, high=1.0
+    )
     return_mode = str(data.get("return_mode") or "b64").strip().lower()
     if return_mode not in {"url", "b64"}:
         raise WorkerInputError("return_mode_invalid", "return_mode 는 url 또는 b64 입니다.")
@@ -397,6 +449,9 @@ def parse_input(event: Any, workdir: Path) -> JobInput:
         return_mode=return_mode,
         r2_key=str(data.get("r2_key") or "").strip(),
         allow_lanczos_fallback=bool(data.get("allow_lanczos_fallback", False)),
+        face_restore=face_restore,
+        face_restore_fidelity=face_restore_fidelity,
+        face_restore_blend=face_restore_blend,
     )
 
 
@@ -655,7 +710,14 @@ def _cover_outscale(src_w: int, src_h: int) -> float:
 
 
 def upscale_video(
-    source: Path, target: Path, *, upscale: str, allow_lanczos_fallback: bool
+    source: Path,
+    target: Path,
+    *,
+    upscale: str,
+    allow_lanczos_fallback: bool,
+    face_restore: str = DEFAULT_FACE_RESTORE,
+    face_restore_fidelity: float = DEFAULT_FACE_RESTORE_FIDELITY,
+    face_restore_blend: float = DEFAULT_FACE_RESTORE_BLEND,
 ) -> dict[str, Any]:
     """720p 결과를 Real-ESRGAN 으로 1920×1080 으로 올린다.
 
@@ -667,7 +729,7 @@ def upscale_video(
 
     if upscale == "off":
         shutil.copyfile(source, target)
-        return {"upscale": "off", "upscale_engine": "none"}
+        return {"upscale": "off", "upscale_engine": "none", "face_restore": "off"}
     engine = "realesrgan_x4v3"
     frame_stats: dict[str, Any] | None = None
     # v4: 1920 폭이 아니라 1920×1080 을 "덮는" 배율 — max(1920/src_w, 1080/src_h).
@@ -700,8 +762,17 @@ def upscale_video(
             check=True,
             timeout=FFMPEG_TIMEOUT,
         )
-        frame_stats = _run_realesrgan_frames(frames_dir, out_dir, outscale=outscale)
+        frame_stats = _run_realesrgan_frames(
+            frames_dir,
+            out_dir,
+            outscale=outscale,
+            face_restore=face_restore,
+            face_restore_fidelity=face_restore_fidelity,
+            face_restore_blend=face_restore_blend,
+        )
         _encode_frames_to_1080p(out_dir, source, target)
+    except FaceRestoreError:
+        raise
     except Exception as exc:  # noqa: BLE001 - AI 업스케일 실패를 조용히 속이지 않는다
         if not allow_lanczos_fallback:
             raise RuntimeError(f"Real-ESRGAN 업스케일 실패: {type(exc).__name__}: {exc}") from exc
@@ -710,6 +781,7 @@ def upscale_video(
     return {
         "upscale": upscale,
         "upscale_engine": engine,
+        "face_restore": face_restore if engine != "ffmpeg_lanczos" else "off",
         "source_wh": [src_w, src_h],
         "target_wh": sorted(UPSCALE_WH, reverse=True),
         "esrgan_outscale": outscale,
@@ -854,14 +926,21 @@ def _soften_teeth_highlights(
 
 
 def _run_realesrgan_frames(
-    frames_dir: Path, out_dir: Path, *, outscale: float | None = None
-) -> dict[str, int]:
+    frames_dir: Path,
+    out_dir: Path,
+    *,
+    outscale: float | None = None,
+    face_restore: str = DEFAULT_FACE_RESTORE,
+    face_restore_fidelity: float = DEFAULT_FACE_RESTORE_FIDELITY,
+    face_restore_blend: float = DEFAULT_FACE_RESTORE_BLEND,
+) -> dict[str, Any]:
     """Real-ESRGAN(x4v3 compact)으로 프레임별 업스케일 → PNG 저장. GPU 필요.
 
     v2: outscale 1.5(1280×704 → 1920×1056)로 재표본을 한 단계 줄이고,
     전역 14% + 입·치아 하이라이트 최대 65%를 원본 리사이즈와 블렌드해 과샤프닝을 완화한다.
     v3: outscale 을 원본 폭에 맞춰 동적(720p≈1.5 · 480p≈2.31)으로 쓰고 치아 보정을 강화한다.
     v4: cover outscale(max(1920/w, 1080/h), 896×448 → 2160×1080)로 키운 뒤 ffmpeg 에서 중앙 crop.
+    v5: face_restore="codeformer" 이면 프레임마다 얼굴만 CodeFormer 로 가볍게 복원한다(기본 off = v4).
     """
     import numpy as np  # noqa: PLC0415
     import torch  # noqa: PLC0415 - GPU 실행 시에만 import
@@ -871,6 +950,21 @@ def _run_realesrgan_frames(
 
     if not ESRGAN_WEIGHTS.is_file():
         raise FileNotFoundError(f"Real-ESRGAN 가중치가 없습니다: {ESRGAN_WEIGHTS}")
+    restorer = None
+    if face_restore == "codeformer":
+        try:
+            import face_restore as face_restore_mod  # noqa: PLC0415
+
+            restorer = face_restore_mod.load_face_restorer(
+                CODEFORMER_DIR,
+                fidelity=face_restore_fidelity,
+                allow_download=FACE_RESTORE_AUTO_DOWNLOAD,
+            )
+        except Exception as exc:  # noqa: BLE001 - 얼굴 복원 실패는 ESRGAN 폴백으로 숨기지 않는다
+            raise FaceRestoreError(
+                f"CodeFormer 초기화 실패: {type(exc).__name__}: {exc}"
+            ) from exc
+    restored_frames = 0
     model = SRVGGNetCompact(
         num_in_ch=3,
         num_out_ch=3,
@@ -907,15 +1001,41 @@ def _run_realesrgan_frames(
         if face_box is not None:
             faces += 1
             esr = _soften_teeth_highlights(esr, base_arr, face_box)
+        if restorer is not None:
+            try:
+                esr, applied = restorer.restore_frame(esr, blend=face_restore_blend)
+            except Exception as exc:  # noqa: BLE001 - 얼굴 복원 실패는 그대로 드러낸다
+                raise FaceRestoreError(
+                    f"CodeFormer 얼굴 복원 실패({frame.name}): {type(exc).__name__}: {exc}"
+                ) from exc
+            if applied:
+                restored_frames += 1
         Image.fromarray(esr).save(out_dir / frame.name, compress_level=1)
         image.close()
         base.close()
         frames += 1
+    stats: dict[str, Any] = {"esrgan_frames": frames, "face_boxes": faces}
+    if restorer is not None:
+        stats.update(
+            {
+                "codeformer_frames": int(getattr(restorer, "frames_restored", restored_frames)),
+                "codeformer_skipped": int(getattr(restorer, "frames_skipped", 0)),
+                "codeformer_fidelity": face_restore_fidelity,
+                "codeformer_blend": face_restore_blend,
+            }
+        )
+        restorer.close()
     print(
-        f"[esrgan] frames={frames} faces={faces} outscale={use_outscale} teeth=v4",
+        f"[esrgan] frames={frames} faces={faces} outscale={use_outscale} teeth=v4"
+        + (
+            f" face_restore=codeformer restored={restored_frames} w={face_restore_fidelity:g}"
+            f" blend={face_restore_blend:g}"
+            if restorer is not None
+            else ""
+        ),
         flush=True,
     )
-    return {"esrgan_frames": frames, "face_boxes": faces}
+    return stats
 
 
 def _encode_frames_to_1080p(frames_dir: Path, source: Path, target: Path) -> None:
@@ -1083,6 +1203,9 @@ def run_job(event: Any) -> dict[str, Any]:
             output,
             upscale=job.upscale,
             allow_lanczos_fallback=job.allow_lanczos_fallback,
+            face_restore=job.face_restore,
+            face_restore_fidelity=job.face_restore_fidelity,
+            face_restore_blend=job.face_restore_blend,
         )
         upscale_s = time.time() - upscale_started
         meta = probe_video(output)

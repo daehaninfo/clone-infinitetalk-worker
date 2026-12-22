@@ -24,7 +24,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
     INFINITETALK_WAV2VEC_DIR=/runpod-volume/weights/chinese-wav2vec2-base \
     INFINITETALK_WEIGHTS=/runpod-volume/weights/InfiniteTalk/single/infinitetalk.safetensors \
     INFINITETALK_LORA=/runpod-volume/weights/lightx2v/lightx2v_I2V_14B_720p_cfg_step_distill_rank64_bf16.safetensors \
-    INFINITETALK_ESRGAN_WEIGHTS=/runpod-volume/weights/realesrgan/realesr-general-x4v3.pth
+    INFINITETALK_ESRGAN_WEIGHTS=/runpod-volume/weights/realesrgan/realesr-general-x4v3.pth \
+    INFINITETALK_CODEFORMER_DIR=/runpod-volume/weights/codeformer
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -62,7 +63,7 @@ RUN printf 'torch==2.4.1\ntorchvision==0.19.1\ntorchaudio==2.4.1\n' > /tmp/torch
 # RunPod SDK + R2 업로드(boto3) + Real-ESRGAN.
 # basicsr 1.4.2 는 torchvision>=0.17 에서 없어진 functional_tensor 를 import 하므로 패치한다.
 # (명령 이름대로 `import basicsr` 를 먼저 하면 degradations.py 를 읽다가 실패하므로 경로부터 찾는다.)
-RUN pip install -c /tmp/torch-constraints.txt runpod boto3 "realesrgan==0.3.0" "basicsr==1.4.2" facexlib gfpgan pillow \
+RUN pip install -c /tmp/torch-constraints.txt runpod boto3 "realesrgan==0.3.0" "basicsr==1.4.2" "facexlib==0.3.0" gfpgan pillow \
     && python - <<'PY'
 from importlib.util import find_spec
 from pathlib import Path
@@ -169,11 +170,17 @@ COPY patches/apply_infinitetalk_patches.py /opt/worker/patches/apply_infinitetal
 RUN python3 /opt/worker/patches/apply_infinitetalk_patches.py /opt/InfiniteTalk \
     && test -f /opt/InfiniteTalk/.clone_worker_v2
 
-COPY it_runtime.py handler.py /opt/worker/
+# v5: CodeFormer 얼굴 복원 — vendored 신경망 정의(codeformer/) + facexlib 정렬 파이프라인(face_restore.py).
+# 가중치(codeformer.pth·detection_Resnet50_Final.pth·parsing_parsenet.pth)는 이미지에 굽지 않고
+# 네트워크 볼륨(/runpod-volume/weights/codeformer)에 둔다(없으면 face_restore.py 가 1회 자동 다운로드).
+COPY codeformer /opt/worker/codeformer
+COPY face_restore.py it_runtime.py handler.py /opt/worker/
 WORKDIR /opt/worker
 
 # 워커 모듈 자체도 import 되는지 확인한다(GPU 없이 import 가능하게 설계된 파일).
-RUN python3 -c "import handler, it_runtime; print('worker import ok', handler.WORKER_VERSION, handler.REPO_DIR)"
+# CodeFormer vendored 신경망과 facexlib 정렬 헬퍼가 이미지의 torch 2.4.1 / torchvision 0.19.1 / facexlib 0.3.0 에서
+# 실제로 import 되는지도 빌드 시점에 확인한다(CPU).
+RUN python3 -c "import handler, it_runtime, face_restore; from codeformer import CodeFormer; from facexlib.utils.face_restoration_helper import FaceRestoreHelper; print('worker import ok', handler.WORKER_VERSION, handler.REPO_DIR)"
 
 # RunPod 서버리스: 컨테이너가 handler.py 를 실행하면 runpod.serverless 가 큐를 받는다.
 CMD ["python3", "/opt/worker/handler.py"]
