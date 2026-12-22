@@ -1,5 +1,10 @@
 """InfiniteTalk 4스텝(LightX2V FP8) 720p + Real-ESRGAN 1080p 업스케일 — RunPod 서버리스 워커.
 
+v2 (2026-12-22): 이미지에 InfiniteTalk 호환 패치(patches/apply_infinitetalk_patches.py)와
+flash_attn(prebuilt 휠)을 굽고, 파이프라인을 프로세스 메모리에 상주시켜(warm cache)
+같은 워커의 다음 작업에서 60GB 가중치 재로드를 건너뛴다. Real-ESRGAN 업스케일 뒤
+입·치아 하이라이트 과샤프닝을 완화하고, ffmpeg 4.4.2 호환 옵션(-vsync cfr)을 쓴다.
+
 계약(클론스튜디오 `services/api/app/console/infinitetalk_gateway.py` 와 같은 모양)
   입력  cond_video_url | cond_video_b64 : 인물 사진 또는 모션 베이스 영상(mp4)
         audio_url | audio_b64           : 조각 음성(wav/mp3)
@@ -9,7 +14,8 @@
         fps (25), motion_frame (9), audio_guide_scale (2.0), text_guide_scale (1.0),
         sample_shift (5.0), return_mode ("url" | "b64"), r2_key (url 반환 시)
   출력  COMPLETED일 때 output = {video_url | video_b64, width, height, fps, duration,
-        frames, upscale, upscale_engine, model, steps, seed, processing_time, r2_key}
+        frames, upscale, upscale_engine, model, steps, seed, processing_time, r2_key,
+        timings, warm_cache}
         실패는 output = {error: "..."} (게이트웨이는 성공으로 바꾸지 않는다)
 
 실행 환경
@@ -34,10 +40,27 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-WORKER_VERSION = "infinitetalk-4step-720p-esrgan-1080p-v1"
+WORKER_VERSION = "infinitetalk-4step-720p-esrgan-1080p-v2"
 MODEL_NAME = "Wan2.1 InfiniteTalk 14B (LightX2V 4-step FP8) + Real-ESRGAN"
 
-REPO_DIR = Path(os.environ.get("INFINITETALK_REPO_DIR", "/opt/InfiniteTalk"))
+_BAKED_REPO_DIR = Path("/opt/InfiniteTalk")
+_BAKED_REPO_MARKER = _BAKED_REPO_DIR / ".clone_worker_v2"
+
+
+def _resolve_repo_dir() -> Path:
+    """v2 패치가 구워진 이미지 저장소를 우선 쓴다.
+
+    엔드포인트 env `INFINITETALK_REPO_DIR` 는 v1 때 볼륨 복사본(/runpod-volume/InfiniteTalk_repo)을
+    가리킬 수 있다. env 에는 R2 시크릿이 함께 있어 통째로 바꿀 수 없으므로, 이미지에 v2 패치
+    저장소가 있으면 그쪽을 쓴다(없으면 env 경로 → /opt/InfiniteTalk).
+    """
+
+    if _BAKED_REPO_MARKER.is_file():
+        return _BAKED_REPO_DIR
+    return Path(os.environ.get("INFINITETALK_REPO_DIR", str(_BAKED_REPO_DIR)))
+
+
+REPO_DIR = _resolve_repo_dir()
 CKPT_DIR = Path(
     os.environ.get("INFINITETALK_CKPT_DIR", "/runpod-volume/weights/Wan2.1-I2V-14B-480P")
 )
@@ -71,8 +94,9 @@ ESRGAN_WEIGHTS = Path(
 WEIGHTS_DIR = Path(os.environ.get("INFINITETALK_WEIGHTS_DIR", "/runpod-volume/weights"))
 DEFAULT_PROMPT = (
     "A Korean lecturer speaking calmly and naturally to the camera in a bright studio, "
-    "natural head and shoulder movement, clear facial expression, steady eye contact, "
-    "professional lecture setting, high detail skin texture, consistent identity"
+    "relaxed natural mouth movement with softly parted lips and subtle natural teeth, "
+    "no exaggerated smile and no prominent or protruding teeth, gentle head and shoulder movement, "
+    "steady eye contact, professional lecture setting, high detail skin texture, consistent identity"
 )
 DEFAULT_STEPS = 4
 MIN_STEPS = 4
@@ -91,6 +115,17 @@ MAX_B64_OUTPUT_BYTES = int(os.environ.get("INFINITETALK_B64_CAP_MB", "24")) * 10
 GEN_TIMEOUT = float(os.environ.get("INFINITETALK_GEN_TIMEOUT", "1800"))
 FFMPEG_TIMEOUT = float(os.environ.get("INFINITETALK_FFMPEG_TIMEOUT", "600"))
 COMFY_STEPS = 4
+
+# v2 업스케일·치아 완화 설정 (2026-12-22)
+# v1 은 outscale=2.0(2560×1408) 으로 줄인 뒤 ffmpeg 로 1920×1080 으로 한 번 더 줄였다.
+# v2 는 1.5배(1920×1056)로 바로 뽑아 재표본을 한 단계 줄인다.
+ESRGAN_OUTSCALE = float(os.environ.get("INFINITETALK_ESRGAN_OUTSCALE", "1.5"))
+# 전역 ESRGAN/원본 리사이즈 가중 블렌드 — 링잉·과샤프닝을 살짝 누른다(0.86 ESRGAN + 0.14 원본).
+ESRGAN_GLOBAL_BLEND = float(os.environ.get("INFINITETALK_ESRGAN_GLOBAL_BLEND", "0.14"))
+# 입·치아 하이라이트 영역 최대 블렌드 비율과 하이라이트 니(0~1)
+TEETH_BLEND_MAX = float(os.environ.get("INFINITETALK_TEETH_BLEND_MAX", "0.65"))
+TEETH_HIGHLIGHT_KNEE = float(os.environ.get("INFINITETALK_TEETH_HIGHLIGHT_KNEE", "0.80"))
+TEETH_HIGHLIGHT_ROLL = float(os.environ.get("INFINITETALK_TEETH_HIGHLIGHT_ROLL", "0.55"))
 
 
 class WorkerInputError(ValueError):
@@ -343,7 +378,7 @@ def probe_video(path: Path) -> dict[str, Any]:
     }
 
 
-def build_command(
+def generate_args(
     job: JobInput,
     *,
     input_json: Path,
@@ -354,13 +389,10 @@ def build_command(
     infinitetalk_dir: Path = INFINITETALK_DIR,
     lora_dir: Path = LORA_DIR,
     quant: str = "fp8",
-    python_bin: str = "python3",
 ) -> list[str]:
-    """InfiniteTalk `generate_infinitetalk.py` 실행 명령(4스텝 LightX2V LoRA·FP8·720P)."""
+    """`generate_infinitetalk.py` 에 넘길 인자 목록(스크립트 이름 제외)."""
 
     command = [
-        python_bin,
-        "generate_infinitetalk.py",
         "--task",
         "infinitetalk-14B",
         "--size",
@@ -393,6 +425,8 @@ def build_command(
         str(job.seed),
         "--num_persistent_param_in_dit",
         "0",
+        "--audio_save_dir",
+        str(save_file.parent / "audio_save"),
         "--save_file",
         str(save_file),
     ]
@@ -402,6 +436,38 @@ def build_command(
     if quant in {"fp8", "int8"} and quant_dir.exists():
         command += ["--quant", quant, "--quant_dir", str(quant_dir)]
     return command
+
+
+def build_command(
+    job: JobInput,
+    *,
+    input_json: Path,
+    save_file: Path,
+    ckpt_dir: Path = CKPT_DIR,
+    quant_dir: Path = QUANT_DIR,
+    wav2vec_dir: Path = WAV2VEC_DIR,
+    infinitetalk_dir: Path = INFINITETALK_DIR,
+    lora_dir: Path = LORA_DIR,
+    quant: str = "fp8",
+    python_bin: str = "python3",
+) -> list[str]:
+    """InfiniteTalk `generate_infinitetalk.py` 서브프로세스 명령(4스텝 LightX2V LoRA·720P)."""
+
+    return [
+        python_bin,
+        "generate_infinitetalk.py",
+        *generate_args(
+            job,
+            input_json=input_json,
+            save_file=save_file,
+            ckpt_dir=ckpt_dir,
+            quant_dir=quant_dir,
+            wav2vec_dir=wav2vec_dir,
+            infinitetalk_dir=infinitetalk_dir,
+            lora_dir=lora_dir,
+            quant=quant,
+        ),
+    ]
 
 
 def _read_output_video(save_file: Path, workdir: Path) -> Path:
@@ -421,8 +487,43 @@ def _read_output_video(save_file: Path, workdir: Path) -> Path:
     raise RuntimeError("generate_infinitetalk.py 가 결과 영상을 만들지 못했습니다.")
 
 
-def generate_video(job: JobInput, workdir: Path) -> Path:
-    """InfiniteTalk 로 720p 조각을 생성한다(4스텝 · LightX2V LoRA · FP8)."""
+def _generate_in_process(job: JobInput, input_json: Path, save_file: Path) -> dict[str, Any]:
+    """같은 워커 프로세스 안에서 generate_infinitetalk.generate() 를 실행한다(warm cache).
+
+    파이프라인·가중치는 generate_infinitetalk.py 의 모듈 캐시(_ENGINE_CACHE)에 남아
+    같은 워커의 다음 작업은 60GB 가중치를 다시 읽지 않는다.
+    """
+
+    from it_runtime import run_generate_in_process  # noqa: PLC0415 - GPU 워커에서만 import
+
+    flags = generate_args(job, input_json=input_json, save_file=save_file)
+    stats = run_generate_in_process(flags, repo_dir=REPO_DIR)
+    stats["mode"] = "inprocess"
+    return stats
+
+
+def _generate_subprocess(job: JobInput, input_json: Path, save_file: Path) -> dict[str, Any]:
+    """디버그용 서브프로세스 경로(INFINITETALK_RUN_MODE=subprocess)."""
+
+    command = build_command(job, input_json=input_json, save_file=save_file)
+    completed = subprocess.run(  # noqa: S603
+        command,
+        cwd=str(REPO_DIR),
+        capture_output=True,
+        timeout=GEN_TIMEOUT,
+    )
+    if completed.returncode != 0:
+        tail = (completed.stderr or b"").decode("utf-8", "replace").strip().splitlines()[-3:]
+        raise RuntimeError("InfiniteTalk 생성 실패: " + " | ".join(line[:200] for line in tail))
+    return {"mode": "subprocess"}
+
+
+def generate_video(job: JobInput, workdir: Path) -> tuple[Path, dict[str, Any]]:
+    """InfiniteTalk 로 720p 조각을 생성한다(4스텝 · LightX2V LoRA).
+
+    v2 기본값은 in-process 실행(warm cache)이다. `INFINITETALK_RUN_MODE=subprocess` 로 켜면
+    v1 처럼 서브프로세스로 돈다.
+    """
 
     if not (REPO_DIR / "generate_infinitetalk.py").is_file():
         raise RuntimeError(f"InfiniteTalk 저장소가 없습니다: {REPO_DIR}")
@@ -434,20 +535,19 @@ def generate_video(job: JobInput, workdir: Path) -> Path:
     }
     input_json.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
     save_file = workdir / "infinitetalk_raw"
-    command = build_command(job, input_json=input_json, save_file=save_file)
     started = time.time()
-    completed = subprocess.run(  # noqa: S603
-        command,
-        cwd=str(REPO_DIR),
-        capture_output=True,
-        timeout=GEN_TIMEOUT,
-    )
-    if completed.returncode != 0:
-        tail = (completed.stderr or b"").decode("utf-8", "replace").strip().splitlines()[-3:]
-        raise RuntimeError("InfiniteTalk 생성 실패: " + " | ".join(line[:200] for line in tail))
+    run_mode = (os.environ.get("INFINITETALK_RUN_MODE") or "inprocess").strip().lower()
+    if run_mode == "subprocess":
+        stats = _generate_subprocess(job, input_json, save_file)
+    else:
+        stats = _generate_in_process(job, input_json, save_file)
+    stats["generate_video_s"] = round(time.time() - started, 2)
     raw = _read_output_video(save_file, workdir)
-    print(f"[infinitetalk] generated {raw.name} in {time.time() - started:.1f}s", flush=True)
-    return raw
+    print(
+        f"[infinitetalk] generated {raw.name} in {time.time() - started:.1f}s stats={stats}",
+        flush=True,
+    )
+    return raw, stats
 
 
 def upscale_video(
@@ -458,12 +558,14 @@ def upscale_video(
     `upscale == "off"` 이면 원본을 그대로 복사한다. Real-ESRGAN 이 없을 때 조용히
     일반 리사이즈로 바꾸지 않고, `allow_lanczos_fallback=True` 인 경우에만 ffmpeg lanczos 로
     올리며 `upscale_engine: "ffmpeg_lanczos"` 로 정직하게 표시한다.
+    v2 부터 업스케일 후 입·치아 하이라이트 과샤프닝을 함께 완화한다.
     """
 
     if upscale == "off":
         shutil.copyfile(source, target)
         return {"upscale": "off", "upscale_engine": "none"}
     engine = "realesrgan_x4v3"
+    frame_stats: dict[str, Any] | None = None
     try:
         frames_dir = source.parent / "esrgan_frames"
         out_dir = source.parent / "esrgan_out"
@@ -483,7 +585,7 @@ def upscale_video(
             check=True,
             timeout=FFMPEG_TIMEOUT,
         )
-        _run_realesrgan_frames(frames_dir, out_dir)
+        frame_stats = _run_realesrgan_frames(frames_dir, out_dir)
         _encode_frames_to_1080p(out_dir, source, target)
     except Exception as exc:  # noqa: BLE001 - AI 업스케일 실패를 조용히 속이지 않는다
         if not allow_lanczos_fallback:
@@ -494,11 +596,83 @@ def upscale_video(
         "upscale": upscale,
         "upscale_engine": engine,
         "target_wh": sorted(UPSCALE_WH, reverse=True),
+        "esrgan_outscale": ESRGAN_OUTSCALE,
+        "teeth_soften": True,
+        **(frame_stats or {}),
     }
 
 
-def _run_realesrgan_frames(frames_dir: Path, out_dir: Path) -> None:
-    """Real-ESRGAN(x4v3 compact)으로 프레임별 4배 업스케일 → PNG 저장. GPU 필요."""
+def _smoothstep(xp: Any, edge0: float, edge1: float, x: Any) -> Any:
+    t = xp.clip((x - edge0) / (edge1 - edge0), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def _detect_face_box(image: Any) -> tuple[int, int, int, int] | None:
+    """OpenCV Haar 로 가장 큰 정면 얼굴 상자(px)를 찾는다. 못 찾으면 None."""
+
+    try:
+        import cv2  # noqa: PLC0415
+        import numpy as np  # noqa: PLC0415
+
+        arr = np.asarray(image.convert("RGB"))
+        scale = 640.0 / max(1, arr.shape[1])
+        small = cv2.resize(arr, (int(arr.shape[1] * scale), int(arr.shape[0] * scale)))
+        gray = cv2.cvtColor(small, cv2.COLOR_RGB2GRAY)
+        cascade = cv2.CascadeClassifier(
+            cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+        )
+        faces = cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(60, 60))
+        if len(faces) == 0:
+            return None
+        fx, fy, fw, fh = max(faces, key=lambda box: box[2] * box[3])
+        return (int(fx / scale), int(fy / scale), int(fw / scale), int(fh / scale))
+    except Exception:  # noqa: BLE001 - 얼굴 검출 실패 시 치아 보정만 건너뛴다
+        return None
+
+
+def _soften_teeth_highlights(
+    out: Any, base: Any, face_box: tuple[int, int, int, int] | None
+) -> Any:
+    """ESRGAN 결과의 입 안 치아 하이라이트만 원본 리사이즈(base)와 블렌드하고
+    하이라이트 꼭대기를 완만하게 눌러 과샤프닝(치아 도드라짐)을 줄인다.
+    얼굴 나머지 영역(눈·안경·피부)·배경은 건드리지 않는다."""
+
+    if face_box is None or TEETH_BLEND_MAX <= 0.0:
+        return out
+    import numpy as np  # noqa: PLC0415
+
+    h, w = out.shape[:2]
+    fx, fy, fw, fh = face_box
+    x0 = max(0, int(fx + 0.18 * fw))
+    x1 = min(w, int(fx + 0.82 * fw))
+    y0 = max(0, int(fy + 0.58 * fh))
+    y1 = min(h, int(fy + 0.99 * fh))
+    if x1 - x0 < 8 or y1 - y0 < 8:
+        return out
+    roi = out[y0:y1, x0:x1].astype(np.float32) / 255.0
+    base_roi = base[y0:y1, x0:x1].astype(np.float32) / 255.0
+    hi = roi.max(axis=2)
+    lo = roi.min(axis=2)
+    lum = roi.mean(axis=2)
+    sat = hi - lo
+    # 밝고(>=0.66) 채도가 낮은(<=0.34) 픽셀 = 치아·입안 하이라이트. 경계는 부드럽게.
+    bright = _smoothstep(np, 0.66, 0.86, lum)
+    neutral = 1.0 - _smoothstep(np, 0.10, 0.34, sat)
+    mask = (bright * neutral)[..., None] * TEETH_BLEND_MAX
+    blended = roi * (1.0 - mask) + base_roi * mask
+    over = np.clip(blended - TEETH_HIGHLIGHT_KNEE, 0.0, None)
+    blended = np.clip(blended - over * TEETH_HIGHLIGHT_ROLL, 0.0, 1.0)
+    result = out.copy()
+    result[y0:y1, x0:x1] = np.round(blended * 255.0).astype(np.uint8)
+    return result
+
+
+def _run_realesrgan_frames(frames_dir: Path, out_dir: Path) -> dict[str, int]:
+    """Real-ESRGAN(x4v3 compact)으로 프레임별 업스케일 → PNG 저장. GPU 필요.
+
+    v2: outscale 1.5(1280×704 → 1920×1056)로 재표본을 한 단계 줄이고,
+    전역 14% + 입·치아 하이라이트 최대 65%를 원본 리사이즈와 블렌드해 과샤프닝을 완화한다.
+    """
 
     import numpy as np  # noqa: PLC0415
     import torch  # noqa: PLC0415 - GPU 실행 시에만 import
@@ -526,11 +700,29 @@ def _run_realesrgan_frames(frames_dir: Path, out_dir: Path) -> None:
         half=torch.cuda.is_available(),
         device="cuda" if torch.cuda.is_available() else "cpu",
     )
+    frames = 0
+    faces = 0
     for frame in sorted(frames_dir.glob("f_*.png")):
         image = Image.open(frame).convert("RGB")
-        output, _ = upsampler.enhance(np.array(image), outscale=2)
-        Image.fromarray(output).save(out_dir / frame.name, compress_level=1)
+        esr, _ = upsampler.enhance(np.array(image), outscale=ESRGAN_OUTSCALE)
+        oh, ow = esr.shape[:2]
+        base = image.resize((ow, oh), Image.LANCZOS)
+        base_arr = np.asarray(base, dtype=np.uint8)
+        if ESRGAN_GLOBAL_BLEND > 0.0:
+            mixed = esr.astype(np.float32) * (1.0 - ESRGAN_GLOBAL_BLEND) + base_arr.astype(
+                np.float32
+            ) * ESRGAN_GLOBAL_BLEND
+            esr = np.clip(np.round(mixed), 0, 255).astype(np.uint8)
+        face_box = _detect_face_box(base)
+        if face_box is not None:
+            faces += 1
+            esr = _soften_teeth_highlights(esr, base_arr, face_box)
+        Image.fromarray(esr).save(out_dir / frame.name, compress_level=1)
         image.close()
+        base.close()
+        frames += 1
+    print(f"[esrgan] frames={frames} faces={faces} outscale={ESRGAN_OUTSCALE}", flush=True)
+    return {"esrgan_frames": frames, "face_boxes": faces}
 
 
 def _encode_frames_to_1080p(frames_dir: Path, source: Path, target: Path) -> None:
@@ -565,7 +757,7 @@ def _encode_frames_to_1080p(frames_dir: Path, source: Path, target: Path) -> Non
             "yuv420p",
             "-r",
             str(_fps_of(source)),
-            "-fps_mode",
+            "-vsync",
             "cfr",
             "-c:a",
             "aac",
@@ -688,14 +880,18 @@ def run_job(event: Any) -> dict[str, Any]:
     workdir.mkdir(parents=True, exist_ok=True)
     try:
         job = parse_input(event, workdir)
-        raw = generate_video(job, workdir)
+        gen_started = time.time()
+        raw, gen_stats = generate_video(job, workdir)
+        gen_total_s = time.time() - gen_started
         output = workdir / "infinitetalk_1080p.mp4"
+        upscale_started = time.time()
         upscale_info = upscale_video(
             raw,
             output,
             upscale=job.upscale,
             allow_lanczos_fallback=job.allow_lanczos_fallback,
         )
+        upscale_s = time.time() - upscale_started
         meta = probe_video(output)
         size_bytes = output.stat().st_size
         result: dict[str, Any] = {
@@ -711,6 +907,22 @@ def run_job(event: Any) -> dict[str, Any]:
             "frames": meta.get("frames") or 0,
             "bytes": size_bytes,
             "processing_time": round(time.time() - started, 2),
+            "timings": {
+                "generate_total_s": round(gen_total_s, 2),
+                "engine_cache_hit": bool(gen_stats.get("cache_hit")),
+                "engine_load_s": gen_stats.get("engine_load_s"),
+                "diffusion_s": gen_stats.get("generate_s"),
+                "save_720p_s": gen_stats.get("save_s"),
+                "import_s": gen_stats.get("import_s"),
+                "upscale_1080p_s": round(upscale_s, 2),
+                "run_mode": gen_stats.get("mode"),
+                "total_s": round(time.time() - started, 2),
+            },
+            "warm_cache": {
+                "enabled": True,
+                "inprocess": gen_stats.get("mode") == "inprocess",
+                "engine_cache_hit": bool(gen_stats.get("cache_hit")),
+            },
             **upscale_info,
         }
         if job.return_mode == "url":

@@ -16,6 +16,7 @@ FROM ${BASE_IMAGE}
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
+    PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
     INFINITETALK_REPO_DIR=/opt/InfiniteTalk \
     INFINITETALK_WEIGHTS_DIR=/runpod-volume/weights \
     INFINITETALK_CKPT_DIR=/runpod-volume/weights/Wan2.1-I2V-14B-480P \
@@ -120,13 +121,55 @@ assert (Path(xfuser_spec.origin).parent / "core" / "distributed" / "__init__.py"
 print("package present: xfuser.core.distributed")
 PY
 
-# flash_attn 은 선택 사항(없으면 attention.py 가 torch SDPA 로 떨어짐)이라 컴파일이 오래 걸리는 flash_attn 은 굽지 않는다.
+# ── flash_attn 정식 설치 (2026-12-22 v2) ────────────────────────────────────────
+# PyPI flash-attn 은 소스 빌드만 제공해(수 시간) 표준 러너 빌드에 못 쓴다.
+# Dao-AILab 공식 릴리스의 prebuilt 휠(torch 2.4 / cu12 / cp311)을 torch 의 C++11 ABI 에 맞춰 고른다.
+RUN python - <<'PY'
+import torch
 
-COPY handler.py /opt/worker/handler.py
+abi = "TRUE" if torch._C._GLIBCXX_USE_CXX11_ABI else "FALSE"
+major, minor = torch.__version__.split("+")[0].split(".")[:2]
+name = f"flash_attn-2.8.3.post2+cu12torch{major}.{minor}cxx11abi{abi}-cp311-cp311-linux_x86_64.whl"
+url = "https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3.post2/" + name.replace("+", "%2B")
+open("/tmp/fa_url.txt", "w").write(url)
+print("torch", torch.__version__, "cuda", torch.version.cuda, "cxx11abi", torch._C._GLIBCXX_USE_CXX11_ABI)
+print("flash_attn wheel:", url)
+PY
+RUN python - <<'PY'
+import subprocess
+import time
+import urllib.request
+
+url = open("/tmp/fa_url.txt").read().strip()
+for attempt in range(5):
+    try:
+        urllib.request.urlretrieve(url, "/tmp/flash_attn.whl")
+        break
+    except Exception as exc:  # noqa: BLE001
+        print("flash_attn wheel download retry", attempt + 1, exc, flush=True)
+        time.sleep(3)
+else:
+    raise SystemExit("flash_attn wheel download failed")
+subprocess.run(["pip", "install", "--no-deps", "/tmp/flash_attn.whl"], check=True)
+import flash_attn
+print("flash_attn import ok:", flash_attn.__version__)
+assert hasattr(flash_attn, "flash_attn_varlen_func"), "flash_attn_varlen_func 없음"
+import os
+os.remove("/tmp/flash_attn.whl")
+PY
+
+# ── InfiniteTalk 호환·속도 패치 (2026-12-22 v2) ──────────────────────────────
+# ① multitalk.py ArgSpec 제거 ② wav2vec2 eager ③ flash_attn 없으면 SDPA 폴백
+# ④ _parse_args(argv)·엔진 상주 캐시·단계 타이밍 ⑤ 1인 모드 불필요한 ref 어텐션 맵 생략
+COPY patches/apply_infinitetalk_patches.py /opt/worker/patches/apply_infinitetalk_patches.py
+RUN python3 /opt/worker/patches/apply_infinitetalk_patches.py /opt/InfiniteTalk \
+    && test -f /opt/InfiniteTalk/.clone_worker_v2
+
+COPY it_runtime.py handler.py /opt/worker/
 WORKDIR /opt/worker
 
 # 워커 모듈 자체도 import 되는지 확인한다(GPU 없이 import 가능하게 설계된 파일).
-RUN python3 -c "import handler; print('handler import ok', handler.WORKER_VERSION)"
+RUN python3 -c "import handler, it_runtime; print('worker import ok', handler.WORKER_VERSION, handler.REPO_DIR)"
 
 # RunPod 서버리스: 컨테이너가 handler.py 를 실행하면 runpod.serverless 가 큐를 받는다.
 CMD ["python3", "/opt/worker/handler.py"]
