@@ -136,26 +136,30 @@ print("torch", torch.__version__, "cuda", torch.version.cuda, "cxx11abi", torch.
 print("flash_attn wheel:", url)
 PY
 RUN python - <<'PY'
+import os
 import subprocess
 import time
+import urllib.parse
 import urllib.request
 
 url = open("/tmp/fa_url.txt").read().strip()
+# pip 은 PEP 427 휠 파일명을 검사하므로 휠 이름 그대로 저장해야 한다(flash_attn.whl 은 거절됨).
+wheel = os.path.join("/tmp", urllib.parse.unquote(url.rsplit("/", 1)[-1]))
 for attempt in range(5):
     try:
-        urllib.request.urlretrieve(url, "/tmp/flash_attn.whl")
+        urllib.request.urlretrieve(url, wheel)
         break
     except Exception as exc:  # noqa: BLE001
         print("flash_attn wheel download retry", attempt + 1, exc, flush=True)
         time.sleep(3)
 else:
     raise SystemExit("flash_attn wheel download failed")
-subprocess.run(["pip", "install", "--no-deps", "/tmp/flash_attn.whl"], check=True)
+print("flash_attn wheel file:", wheel, os.path.getsize(wheel), flush=True)
+subprocess.run(["pip", "install", "--no-deps", wheel], check=True)
 import flash_attn
 print("flash_attn import ok:", flash_attn.__version__)
 assert hasattr(flash_attn, "flash_attn_varlen_func"), "flash_attn_varlen_func 없음"
-import os
-os.remove("/tmp/flash_attn.whl")
+os.remove(wheel)
 PY
 
 # ── InfiniteTalk 호환·속도 패치 (2026-12-22 v2) ──────────────────────────────
