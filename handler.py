@@ -783,6 +783,7 @@ def _run_realesrgan_frames(
     전역 14% + 입·치아 하이라이트 최대 65%를 원본 리사이즈와 블렌드해 과샤프닝을 완화한다.
     v3: outscale 을 원본 폭에 맞춰 동적(720p≈1.5 · 480p≈2.31)으로 쓰고 치아 보정을 강화한다.
     """
+    import numpy as np  # noqa: PLC0415
     import torch  # noqa: PLC0415 - GPU 실행 시에만 import
     from PIL import Image  # noqa: PLC0415
     from realesrgan import RealESRGANer  # noqa: PLC0415
